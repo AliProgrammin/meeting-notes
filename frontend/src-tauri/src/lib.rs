@@ -98,7 +98,7 @@ fn acquire_startup_logger<T, E>(
     acquire(StartupLogDestination::Stream).map(|logger| (logger, false))
 }
 
-fn meetily_log_builder(
+fn app_log_builder(
     targets: Vec<tauri_plugin_log::Target>,
     verbose: bool,
 ) -> tauri_plugin_log::Builder {
@@ -183,7 +183,7 @@ fn split_startup_logger<R: Runtime>(
                 }
             }
         };
-        let (_, level, logger) = meetily_log_builder(targets, verbose).split(app)?;
+        let (_, level, logger) = app_log_builder(targets, verbose).split(app)?;
         Ok((level, logger))
     })
 }
@@ -571,7 +571,6 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(whisper_engine::parallel_commands::ParallelProcessorState::new())
         .manage(Arc::new(RwLock::new(
@@ -588,10 +587,10 @@ pub fn run() {
             match split_startup_logger(_app.handle(), app_data_dir, verbose) {
                 Ok(((level, logger), persistent)) => {
                     if tauri_plugin_log::attach_logger(level, logger).is_err() || !persistent {
-                        eprintln!("Meetily logging is unavailable or degraded.");
+                        eprintln!("Meeting Notes logging is unavailable or degraded.");
                     }
                 }
-                Err(_) => eprintln!("Meetily logging is unavailable or degraded."),
+                Err(_) => eprintln!("Meeting Notes logging is unavailable or degraded."),
             }
 
             log::info!("Starting application...");

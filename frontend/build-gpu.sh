@@ -1,5 +1,5 @@
 #!/bin/bash
-# GPU-accelerated build script for Meetily
+# GPU-accelerated build script for Meeting Notes
 # Automatically detects and builds with optimal GPU features
 
 set -e
@@ -11,7 +11,7 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-echo -e "${BLUE}🚀 Meetily GPU-Accelerated Build Script${NC}"
+echo -e "${BLUE}🚀 Meeting Notes GPU-Accelerated Build Script${NC}"
 echo ""
 
 # Export CUDA flags for Linux/NVIDIA
@@ -52,7 +52,7 @@ else
 fi
 
 echo ""
-echo -e "${BLUE}📦 Building Meetily...${NC}"
+echo -e "${BLUE}📦 Building Meeting Notes...${NC}"
 echo ""
 
 # Check for pnpm or npm
@@ -118,8 +118,9 @@ if [ -n "$TAURI_GPU_FEATURE" ]; then
 fi
 
 echo -e "   Building in $HELPER_DIR with features: ${HELPER_FEATURES:-none}"
+# Separate target dir: with Rust 1.100+ a shared one makes a "llama-helper" folder that breaks the app build.
 # llama.cpp's bundled cpp-httplib does not compile against OpenSSL 4 (const X509_NAME); the helper never uses HTTPS, so build it without OpenSSL.
-(cd "$HELPER_DIR" && CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release $HELPER_FEATURES)
+(cd "$HELPER_DIR" && CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE cargo build --release --target-dir ../target/helper $HELPER_FEATURES)
 
 if [ $? -ne 0 ]; then
     echo -e "${RED}❌ Failed to build llama-helper${NC}"
@@ -152,12 +153,12 @@ fi
 # The binary is in the workspace target directory, which is one level up from frontend
 # if we are in frontend dir.
 WORKSPACE_ROOT="$FRONTEND_DIR/.."
-SRC_PATH="$WORKSPACE_ROOT/target/release/$BASE_BINARY"
+SRC_PATH="$WORKSPACE_ROOT/target/helper/release/$BASE_BINARY"
 DEST_PATH="$BINARIES_DIR/$SIDECAR_BINARY"
 
 if [ ! -f "$SRC_PATH" ]; then
     # Fallback: check if we are running from root and target is in root
-    SRC_PATH="target/release/$BASE_BINARY"
+    SRC_PATH="target/helper/release/$BASE_BINARY"
 fi
 
 if [ -f "$SRC_PATH" ]; then
@@ -165,9 +166,9 @@ if [ -f "$SRC_PATH" ]; then
     echo -e "${GREEN}✅ Copied binary to $DEST_PATH${NC}"
 else
     echo -e "${RED}❌ Binary not found at $SRC_PATH${NC}"
-    # List contents of target/release to help debugging
-    echo -e "${YELLOW}Contents of target/release:${NC}"
-    ls -la "$WORKSPACE_ROOT/target/release/" || ls -la "target/release/"
+    # List contents of target/helper/release to help debugging
+    echo -e "${YELLOW}Contents of target/helper/release:${NC}"
+    ls -la "$WORKSPACE_ROOT/target/helper/release/" || ls -la "target/helper/release/"
     exit 1
 fi
 

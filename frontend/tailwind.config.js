@@ -27,6 +27,12 @@ module.exports = {
   				DEFAULT: 'hsl(var(--secondary))',
   				foreground: 'hsl(var(--secondary-foreground))'
   			},
+  			blue: {
+  				50: '#EEF6FF', 100: '#D9EAFF', 200: '#B5D6FF', 300: '#80BAFF', 400: '#4299FF',
+  				500: '#2389FF', 600: '#0679FF', 700: '#0561CC', 800: '#084C9E', 900: '#0B3A75', 950: '#0D1B2A'
+  			},
+  			purple: { 50: '#EAF8FA', 100: '#D2F0F3', 600: '#2D2E84' },
+  			gray: { 800: '#1B2C40', 900: '#0D1B2A' },
   			tertiary: '#64748b',
   			card: {
   				DEFAULT: 'hsl(var(--card))',

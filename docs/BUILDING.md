@@ -1,4 +1,4 @@
-# Building Meetily from Source
+# Building Meeting Notes from Source
 
 This guide explains source builds on each supported platform. Start with the build notes below, then use the platform instructions that match your machine.
 
@@ -14,7 +14,7 @@ pnpm install --frozen-lockfile
 
 Frozen installation keeps the lockfile and installed dependency set aligned. When intentionally changing dependencies, update and commit `pnpm-lock.yaml`.
 
-- **Linux:** Meetily is built from source; choose acceleration for the environment where you build.
+- **Linux:** Meeting Notes is built from source; choose acceleration for the environment where you build.
 - **Windows packages:** Distribution builds use Vulkan-enabled Whisper and require an AVX2-capable x64 CPU. AVX-512 is not required.
 - **CUDA:** NVIDIA CUDA support requires a compatible source build and CUDA toolchain; the standard Windows installer does not select it automatically.
 
@@ -27,7 +27,7 @@ Installing frontend dependencies does not prepare `llama-helper`. The desktop de
 From the repository root, build the helper and inspect the native host target:
 
 ```bash
-cargo build -p llama-helper
+cargo build -p llama-helper --target-dir target/helper
 rustc -vV
 ```
 
@@ -37,10 +37,10 @@ Create `frontend/src-tauri/binaries/`, then copy the built executable using the 
 
 | Platform | Built executable | Staged destination |
 | --- | --- | --- |
-| macOS/Linux | `target/debug/llama-helper` | `frontend/src-tauri/binaries/llama-helper-<host-triple>` |
-| Windows | `target/debug/llama-helper.exe` | `frontend/src-tauri/binaries/llama-helper-<host-triple>.exe` |
+| macOS/Linux | `target/helper/debug/llama-helper` | `frontend/src-tauri/binaries/llama-helper-<host-triple>` |
+| Windows | `target/helper/debug/llama-helper.exe` | `frontend/src-tauri/binaries/llama-helper-<host-triple>.exe` |
 
-For a production build, run `cargo build -p llama-helper --release` and copy the executable from `target/release/` to the same target-suffixed destination, only after the build succeeds.
+For a production build, run `cargo build -p llama-helper --release --target-dir target/helper` and copy the executable from `target/helper/release/` to the same target-suffixed destination, only after the build succeeds.
 
 These commands build the helper without an explicit GPU backend. Its optional acceleration features are `metal`, `cuda`, and `vulkan`, each requiring a compatible platform and toolchain. Do not forward Whisper's `coreml`, `hipblas`, or `openblas` flags to the helper.
 
@@ -66,13 +66,13 @@ Release builds normally log `app_lib` at Info level under `logs/`. To enable Deb
 
 | Platform | App data directory |
 | --- | --- |
-| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/com.meetily.ai` |
-| macOS | `~/Library/Application Support/com.meetily.ai` |
-| Windows | `%APPDATA%\com.meetily.ai` |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/co.meetingnotes.desktop` |
+| macOS | `~/Library/Application Support/co.meetingnotes.desktop` |
+| Windows | `%APPDATA%\co.meetingnotes.desktop` |
 
 Append `logs-dev/` for development builds or `logs/` for release builds. If the persistent log path is unavailable or unwritable, logging may fall back to a stream, so log files are not guaranteed.
 
-`RUST_LOG` does not control Meetily's configured application logger; build tools or dependencies may handle it separately.
+`RUST_LOG` does not control Meeting Notes's configured application logger; build tools or dependencies may handle it separately.
 
 Inspect the terminal's Rust logs and the desktop app's developer tools when diagnosing frontend/native interaction. For audio problems, inspect the pipeline and transcription-worker summaries for dropped samples, speech-segment statistics, queue depth, and failures. Use synthetic audio and redact sensitive data before sharing diagnostics.
 
@@ -84,7 +84,7 @@ The `clean_run.sh` and Windows wrapper scripts are alternative launch paths, but
 
 ## 🐧 Building on Linux
 
-This guide helps you build Meetily on Linux with **automatic GPU acceleration**. The build system detects your hardware and configures the best performance automatically.
+This guide helps you build Meeting Notes on Linux with **automatic GPU acceleration**. The build system detects your hardware and configures the best performance automatically.
 
 ---
 
@@ -304,7 +304,7 @@ TAURI_GPU_FEATURE=openblas ./build-gpu.sh
 After successful build:
 
 ```
-src-tauri/target/release/bundle/appimage/Meetily_<version>_amd64.AppImage
+src-tauri/target/release/bundle/appimage/Meeting Notes_<version>_amd64.AppImage
 ```
 
 ---

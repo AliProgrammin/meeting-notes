@@ -24,14 +24,14 @@ export function WelcomeStep() {
 
   return (
     <OnboardingContainer
-      title="Welcome to Meetily"
+      title="Welcome to Meeting Notes"
       description="Record. Transcribe. Summarize. All on your device."
       step={1}
       hideProgress={true}
     >
       <div className="flex flex-col items-center space-y-10">
-        {/* Divider */}
-        <div className="w-16 h-px bg-gray-300" />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/logo-collapsed.png" alt="" className="w-24 h-24" />
 
         {/* Features Card */}
         <div className="w-full max-w-md bg-white rounded-lg border border-gray-200 shadow-sm p-6 space-y-4">
@@ -54,7 +54,7 @@ export function WelcomeStep() {
         <div className="w-full max-w-xs space-y-3">
           <Button
             onClick={goNext}
-            className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white"
+            className="w-full h-11 bg-blue-600 hover:bg-blue-700 text-white"
           >
             Get Started
           </Button>
