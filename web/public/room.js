@@ -1,5 +1,5 @@
 // The recording: start, the live room with the waves and the text, the small window, and the end.
-import { $, action, api, clock, dirOf, el, failed, icon, inOrder, isArabic, onPhone, toast } from './ui.js';
+import { $, action, api, clock, dirOf, el, failed, icon, inOrder, isArabic, onPhone, signedIn, toast } from './ui.js';
 import { sendPads, typed } from './pads.js';
 import { NoSound, openMeeting, openMic, Recording } from './capture.js';
 
@@ -62,6 +62,7 @@ export async function start({ kind, title, language }) {
 }
 let starting = false;
 async function begin({ kind, title, language }) {
+  await signedIn.catch(() => {});
   let tab = null, mic = null;
   if (kind === 'online') tab = await shareTab();
   try { mic = await openMic(); } catch {
@@ -227,8 +228,8 @@ async function read() {
   if (now === n) n.reader = setTimeout(read, 1300);
 }
 
-export function line(s, names) {
-  return el('p', { class: `line ${s.who === 'You' ? 'you' : 'others'}`, dir: dirOf(s.text) }, el('span', { class: 'who' }, el('b', {}, names?.[s.who] ?? s.who), el('time', {}, clock(s.start))),
+export function line(s, names, before) {
+  return el('p', { class: `line ${s.who === 'You' ? 'you' : 'others'}${before?.who === s.who ? ' same' : ''}`, dir: dirOf(s.text) }, el('span', { class: 'who' }, el('b', {}, names?.[s.who] ?? s.who), el('time', {}, clock(s.start))),
     el('span', { class: 'said', lang: isArabic(s.text) ? 'ar' : null }, inOrder(s.text)));
 }
 
@@ -270,7 +271,7 @@ function controls(n, small) {
   const b = (name, i, text, run, kind = '', { short, ...extra } = {}) => el('button', { class: `control ${kind}`, title: text, 'aria-label': text, 'data-control': name, onclick: run, ...extra }, icon(i), small ? short && el('span', {}, short) : el('span', {}, text));
   return [
     b('pause', n.r.paused ? 'play' : 'pause', n.r.paused ? 'Resume' : 'Pause', () => { n.r.setPaused(!n.r.paused); state(); }),
-    n.noMic && !small && b('mute', 'mic', 'Use my microphone', action(useMic)),
+    n.noMic && b('mute', 'mic', 'Use my microphone', action(useMic)),
     !n.noMic && n.kind === 'online' && b('mute', n.r.muted ? 'off' : 'mic', n.r.muted ? 'Unmute me' : 'Mute me', () => { n.r.setMuted(!n.r.muted); state(); }, n.r.muted ? 'on' : ''),
     !small && !onPhone && 'documentPictureInPicture' in window && b('mini', 'window', 'Small window', action(openMini)),
     b('end', 'stop', 'End and write notes', action(() => finish()), 'end', { short: 'End' }),
@@ -338,7 +339,7 @@ export function room() {
     el('section', { class: 'stage live', 'aria-label': 'Recording' },
       el('div', { class: 'stage-top' }, el('span', { class: 'rec' }, el('i', { class: 'dot' }), el('span', { id: 'clock', role: 'timer' }, clock(n.r.seconds))), title),
       n.wave.canvas,
-      el('div', { class: 'legend' }, n.kind === 'online' && el('span', { class: 'others' }, 'Others'), el('span', { class: 'you' }, n.kind === 'online' ? 'You' : 'The room'), el('span', { id: 'hint', class: 'hint', role: 'status', hidden: true })),
+      el('div', { class: 'legend' }, el('div', { class: 'voices' }, n.kind === 'online' && el('span', { class: 'others' }, 'Others'), el('span', { class: 'you' }, n.kind === 'online' ? 'You' : 'Speakers')), el('span', { id: 'hint', class: 'hint', role: 'status', hidden: true })),
       el('div', { class: 'controls', 'data-controls': '' }),
       el('div', { id: 'over', role: 'alert', hidden: true })),
     el('div', { class: 'split' },

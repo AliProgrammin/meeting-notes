@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -26,8 +26,10 @@ async function start(options = {}) {
     const text = await r.text();
     return { status: r.status, body: text.startsWith('{') ? JSON.parse(text) : text };
   };
-  return { store, app, call };
+  return { store, app, call, port: server.address().port };
 }
+/** fetch cleans an address before it sends it, so these go out by hand. */
+const raw = (t, path) => new Promise((done, fail) => request({ port: t.port, path, headers: { 'X-Gate-User': 'sara@example.com' } }, r => { r.resume(); done(r.statusCode); }).on('error', fail).end());
 const sound = new Uint8Array([1, 2, 3]);
 async function record({ call }, seconds = 60) {
   const { body: m } = await call('POST', '/api/meetings', { body: {} });
@@ -86,6 +88,8 @@ test('bad paths and names do not leave the folder of the person', async () => {
   assert.equal((await t.call('GET', '/api/meetings/..%2f..')).status, 404);
   assert.equal((await t.call('GET', '/..%2fserver.mjs')).status, 404);
   assert.equal((await t.call('GET', '/package.json')).status, 404);
+  for (const p of ['//', '///', '/\\\\', '/%', '/api/meetings/%00']) assert.ok([400, 404].includes((await raw(t, p))), p);
+  assert.equal((await t.call('GET', '/healthz')).status, 200);
 });
 
 test('the monthly limit stops a new recording at its start, and never one that runs', async () => {
@@ -199,6 +203,8 @@ test('search finds words in the title, the notes and the transcript, only of the
   const { id } = await record(t);
   await transcribe(t, id, [{ start: 0, end: 2, who: 'You', text: 'نؤجل الإطلاق إلى الأحد' }]);
   await t.app.tick();
+  assert.equal((await t.call('GET', `/api/search?q=${encodeURIComponent('الأحد')}`)).body.found[0].tab, 'transcript');
+  assert.equal((await t.call('GET', '/api/search?q=slow')).body.found[0].tab, '');
   const search = async (q, options) => (await t.call('GET', `/api/search?q=${encodeURIComponent(q)}`, options)).body.found.map(f => f.id);
   assert.deepEqual(await search('map slow'), [id]);
   assert.deepEqual(await search('الاطلاق'), [id]);
@@ -255,4 +261,27 @@ test('another tab cannot end or delete a recording that runs, and a closed tab g
   t.app.heard.set(m.id, Date.now() - 4 * 60_000);
   await t.app.tick();
   assert.equal((await t.call('GET', `/api/meetings/${m.id}`)).body.status, 'transcribing');
+});
+
+test('data of one person is not taken when another person signed in on the same browser', async () => {
+  const t = await start();
+  const { body: m } = await t.call('POST', '/api/meetings', { body: {} });
+  const as = (user, owner) => t.call('PUT', `/api/meetings/${m.id}/pad`, { user, body: { text: 'x' }, headers: { 'X-For': encodeURIComponent(owner) } });
+  assert.equal((await as('omar@example.com', 'sara@example.com')).status, 401);
+  assert.equal((await as('sara@example.com', 'sara@example.com')).status, 200);
+});
+
+test('the hours come from the sound, one person has at most 3 recordings at once, and no text stays after a delete', async () => {
+  const t = await start();
+  const { id } = await record(t, 1);
+  await transcribe(t, id);
+  await t.app.tick();
+  assert.match((await t.store.keys('usage/'))[0], /-58$/);
+  assert.equal((await t.store.keys('usage/')).length, 1);
+  for (const status of [200, 200, 200, 429]) assert.equal((await t.call('POST', '/api/meetings', { body: {} })).status, status);
+
+  const t2 = await start();
+  await t2.store.putJson('meetings/u/gone/transcript.json', { segments: [] });
+  await t2.app.tick();
+  assert.deepEqual(await t2.store.keys('meetings/'), []);
 });

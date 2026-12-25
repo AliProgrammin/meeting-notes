@@ -1,9 +1,12 @@
 // Records two tracks: `tab` (the sound of the meeting) and `mic` (the person). Each track goes to the server in
 // pieces of some seconds, so the text comes while people talk. A piece stays on the disk of this computer until the
 // server has it, so a lost network, a reload or a crash loses only the last seconds.
+import { headersFor, me, signedIn } from './ui.js';
+
 const PIECE_MS = 2500;
 const FORMAT = 'audio/webm;codecs=opus';
 const MAX_MS = 4 * 3600 * 1000;
+const KEEP_MS = 30 * 86_400_000; // sound of a person who never came back to this browser
 
 export const canRecord = () => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(FORMAT) && !!navigator.mediaDevices?.getUserMedia;
 /** Only Chrome, Edge, Brave and other Chromium browsers on a computer give the sound of a tab. */
@@ -25,9 +28,9 @@ const onDisk = async (mode, run) => {
 const forget = piece => piece.key.then(key => onDisk('readwrite', s => s.delete(key))).catch(() => {});
 
 /** 'saved', 'gone' (this recording was ended or deleted), 'signed out' or 'later'. */
-async function put({ url, data }) {
+async function put({ url, data, owner }) {
   try {
-    const r = await fetch(url, { method: 'PUT', body: data, headers: { 'X-App': 'meeting-notes' }, redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+    const r = await fetch(url, { method: 'PUT', body: data, headers: headersFor(owner), redirect: 'manual', signal: AbortSignal.timeout(20_000) });
     if (r.ok || r.status === 413) return 'saved';
     if (r.type === 'opaqueredirect' || r.status === 401) return 'signed out';
     return [404, 409].includes(r.status) ? 'gone' : 'later';
@@ -37,8 +40,10 @@ async function put({ url, data }) {
 /** Send the sound that an earlier page could not send. Gives the number of pieces that the server has now. */
 export async function sendLeft() {
   const [keys, all] = await Promise.all([onDisk('readonly', s => s.getAllKeys()), onDisk('readonly', s => s.getAll())]);
+  await signedIn;
   let saved = 0;
-  for (const id of new Set(all.map(p => p.id))) {
+  for (const [i, p] of all.entries()) if (p.owner !== me.email && Date.now() - p.made > KEEP_MS) await onDisk('readwrite', s => s.delete(keys[i]));
+  for (const id of new Set(all.filter(p => p.owner === me.email).map(p => p.id))) {
     // The tab that records holds this lock. Its pieces are not left behind.
     await navigator.locks.request(`recording ${id}`, { ifAvailable: true }, async free => {
       if (!free) return;
@@ -122,7 +127,7 @@ export class Recording extends EventTarget {
     const recorder = new MediaRecorder(sound, { mimeType: FORMAT, audioBitsPerSecond: 32000 });
     recorder.addEventListener('dataavailable', e => {
       if (!e.data.size) return;
-      const piece = { id: this.id, url: `/api/meetings/${this.id}/audio/${part}/${n++}`, data: e.data };
+      const piece = { id: this.id, owner: me.email, made: Date.now(), url: `/api/meetings/${this.id}/audio/${part}/${n++}`, data: e.data };
       this.queue.push({ ...piece, at: performance.now(), key: onDisk('readwrite', s => s.add(piece)) });
       this.queue.at(-1).key.catch(() => {});
       this.send();

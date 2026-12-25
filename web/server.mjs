@@ -27,6 +27,9 @@ const STALLED = 120_000; // the speech server gives a silent recording back afte
 const LEFT = 3 * 60_000; // the tab of the recording was closed
 const ABANDONED = 5 * 3600_000; // no sign of the tab: it can still come back with sound, for example after a long loss of the network
 const LIVE = 15_000;
+const MAX_AT_ONCE = 3; // recordings of one person
+const MAX_PIECES = 7000; // of one part: more than 4 hours
+const MAX_QUESTIONS = 300; // calls of the model for one person on one day
 const PART = /^(mic|tab)-\d{1,9}$/;
 const ID = /^[0-9a-f-]{36}$/;
 
@@ -62,6 +65,15 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
   const withLive = m => (isLive(m) ? { ...m, live: true } : m);
   const notLive = m => { if (isLive(m)) throw new HttpError(409, 'This meeting is being recorded in another tab. End it there.'); };
   let warmed = 0;
+  let today = { day: '', calls: new Map() };
+  /** Each call of the model costs money. */
+  function count(user) {
+    const day = new Date().toISOString().slice(0, 10);
+    if (today.day !== day) today = { day, calls: new Map() };
+    const n = (today.calls.get(user) ?? 0) + 1;
+    if (n > MAX_QUESTIONS) throw new HttpError(429, 'That is enough for today. Ask again tomorrow.');
+    today.calls.set(user, n);
+  }
 
   // Two requests that change the same meeting wait for each other. The website runs as one copy.
   const lines = new Map();
@@ -98,6 +110,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
 
   async function create(user, { title, language, kind }) {
     if (await usedSeconds() >= maxHours * 3600) throw new HttpError(429, `The team used its ${maxHours} hours for this month. Ask the owner to raise the limit.`);
+    if ((await allMeetings(user)).filter(isLive).length >= MAX_AT_ONCE) throw new HttpError(429, 'You already record in other tabs. End one of them first.');
     const name = cleanTitle(title);
     const m = {
       id: randomUUID(), title: name || 'New meeting', named: !!name, createdAt: new Date().toISOString(), status: 'recording',
@@ -114,6 +127,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
   async function piece(req, user, id, part, n) {
     const m = await meeting(user, id);
     if (m.status !== 'recording') throw new HttpError(409, 'This recording is finished.');
+    if (Number(n) >= MAX_PIECES) throw new HttpError(413, 'This recording is too long.');
     const data = await body(req, MAX_PIECE);
     if (data.length) await store.put(`${sound(user, id)}/${part}/${n.padStart(6, '0')}.webm`, data);
     // After a long pause or a lost network, the speech server took another job. Call it again.
@@ -148,7 +162,14 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
   }
 
   /** Move each waiting meeting one step on. The page of a meeting does the same when it asks for the state. */
-  let busy = false;
+  let busy = false, swept = 0;
+  /** A server that worked on a meeting at the moment of its deletion can leave a text behind. */
+  async function sweep() {
+    swept = Date.now();
+    const keys = await store.keys('meetings/'), folder = k => k.slice(0, k.lastIndexOf('/'));
+    const real = new Set(keys.filter(k => k.endsWith('/meeting.json')).map(folder));
+    await store.remove(keys.filter(k => !real.has(folder(k))));
+  }
   async function tick() {
     if (busy) return;
     busy = true;
@@ -157,10 +178,12 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
         const [, user, id] = key.split('/');
         try { await step(user, id); } catch (e) { log.error('step failed', id, e.message); }
       }
+      if (Date.now() - swept > 3600_000) await sweep();
     } catch (e) { log.error('tick failed', e.message); } finally { busy = false; }
   }
 
   const working = new Map();
+  const writing = new Set(); // meetings whose notes are written again
   /** At most one step for a meeting at a time: the page and the clock can both ask for it. */
   function step(user, id) {
     if (!working.has(id)) working.set(id, move(user, id).finally(() => working.delete(id)));
@@ -203,6 +226,12 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       if (made) await store.putJson(`${base(user, id)}/notes.json`, made);
       Object.assign(now, { status: 'ready', duration: transcript.duration || now.duration, ...(failed && { notesError: true }) });
       if (!now.named && made?.title) now.title = made.title;
+      // The page told the length. The sound tells the truth.
+      const month = m.finishedAt?.slice(0, 7), real = transcript.duration;
+      if (month && real && real !== m.duration) {
+        await store.putJson(`usage/${month}/${id}-${real}`, {});
+        await store.remove([`usage/${month}/${id}-${m.duration}`]);
+      }
     }).catch(e => { if (e.status !== 404) throw e; });
     await store.remove([key]);
     heard.delete(id);
@@ -240,9 +269,10 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       const parts = [m.title, ...(n?.summary ?? []), ...(n?.decisions ?? []), ...(n?.tasks ?? []).map(x => [x.task, x.owner, x.due].filter(Boolean).join(', ')), ...(n?.questions ?? []), p?.text ?? '', ...(t?.segments ?? []).map(s => s.text)];
       const whole = plain(parts.join('\n'));
       if (!wanted.every(w => whole.includes(w))) return null;
-      const place = parts.slice(1).find(x => wanted.some(w => plain(x).includes(w))) ?? '';
+      const where = parts.slice(1).findIndex(x => wanted.some(w => plain(x).includes(w))) + 1, place = where ? parts[where] : '';
+      const lines = t?.segments?.length ?? 0;
       const at = Math.max(0, ...wanted.map(w => plain(place).indexOf(w)));
-      return { id: m.id, text: (at > 50 ? '...' : '') + place.slice(at > 50 ? at - 40 : 0, at + 110) };
+      return { id: m.id, tab: where && where >= parts.length - lines ? 'transcript' : where && where === parts.length - lines - 1 ? 'mine' : '', text: (at > 50 ? '...' : '') + place.slice(at > 50 ? at - 40 : 0, at + 110) };
     }));
     return { found: found.filter(Boolean) };
   }
@@ -253,6 +283,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       .map(q => ({ role: q?.role === 'assistant' ? 'assistant' : 'user', content: String(q?.content ?? '').slice(0, 6000) })).filter(q => q.content.trim());
     if (asked.at(-1)?.role !== 'user') throw new HttpError(400, 'Write a question.');
     if (m.status !== 'ready') throw new HttpError(409, 'The transcript is not ready.');
+    count(user);
     const pieces = ask(await forModel(user, m), asked)[Symbol.asyncIterator]();
     let next;
     try { next = await pieces.next(); } catch (e) { log.error('question failed', m.id, e.message); throw new HttpError(502, 'The answer did not come. Try again.'); }
@@ -308,7 +339,8 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       return { saved: true };
     }
     if (action === 'pad' && is('PUT')) {
-      await store.putJson(file('pad'), { text: String((await json(req, MAX_PAD * 4)).text ?? '').slice(0, MAX_PAD) });
+      const text = String((await json(req, MAX_PAD * 4)).text ?? '').slice(0, MAX_PAD);
+      await alone(id, async () => { await meeting(user, id); await store.putJson(file('pad'), { text }); });
       return { saved: true };
     }
     if (action === 'ticks' && is('PUT')) {
@@ -319,6 +351,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     if (action === 'notes' && is('POST')) {
       if (m.status !== 'ready') throw new HttpError(409, 'The transcript is not ready.');
       const { language, undo } = await json(req);
+      if (writing.has(id)) throw new HttpError(409, 'The notes are being written now. Wait some seconds.');
       if (undo) {
         const old = await store.getJson(file('before'));
         if (!old) throw new HttpError(409, 'There are no older notes.');
@@ -329,8 +362,10 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
         return { ...now, notes: old.notes, ticks: old.ticks };
       }
       if (isLanguage(language)) m.language = language;
+      count(user);
+      writing.add(id);
       let made;
-      try { made = await makeNotes(user, m); } catch (e) { log.error('notes failed', id, e.message); throw new HttpError(502, 'The notes could not be written now. Try again in a minute.'); }
+      try { made = await makeNotes(user, m); } catch (e) { log.error('notes failed', id, e.message); throw new HttpError(502, 'The notes could not be written now. Try again in a minute.'); } finally { writing.delete(id); }
       const now = await change(user, id, async x => {
         const [old, ticks] = await Promise.all([store.getJson(file('notes')), store.getJson(file('ticks'))]);
         if (old) await store.putJson(file('before'), { notes: old, ticks: ticks?.done ?? [], title: x.title, language: x.language });
@@ -352,13 +387,18 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       res.writeHead(status, { ...HEADERS, 'Content-Type': type, ...(small && { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }), ...extra });
       res.end(small ? gzipSync(data) : data);
     };
-    const url = new URL(req.url, 'http://x');
-    const path = url.pathname;
+    let path = '';
     try {
+      let url;
+      try { url = new URL(`http://x${req.url}`); } catch { throw new HttpError(400, 'Not a valid address.'); }
+      path = url.pathname;
       if (path === '/healthz') return send(200, 'text/plain', 'ok');
       if (path.startsWith('/api/')) {
         const email = String(req.headers['x-gate-user'] ?? devUser ?? '').trim().toLowerCase();
         if (!email.includes('@')) throw new HttpError(401, 'Sign in first.');
+        // The page says whose data it sends. When another person signed in on this browser, the data waits for its owner.
+        const owner = req.headers['x-for'];
+        if (owner && decodeURIComponent(owner) !== email) throw new HttpError(401, 'Another person is signed in.');
         // Another website cannot send this header, so it cannot act for the person.
         if (req.method !== 'GET' && req.headers['x-app'] !== 'meeting-notes') throw new HttpError(403, 'Not allowed.');
         req.email = email;

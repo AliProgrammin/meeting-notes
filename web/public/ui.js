@@ -38,11 +38,15 @@ export function icon(name, size = 20) {
 export class ApiError extends Error { constructor(message, status) { super(message); this.status = status; } }
 const SIGNED_OUT = 'Your sign-in ended. Reload this page and sign in again.';
 
-async function request(method, path, body, options = {}) {
+/** The person of this page. Each call names them, because somebody else can sign in on the same browser. */
+export const me = { email: '' };
+export const headersFor = email => ({ 'X-App': 'meeting-notes', ...(email && { 'X-For': encodeURIComponent(email) }) });
+
+async function request(method, path, body, { owner = me.email, ...options } = {}) {
   let r;
   for (let tries = 0; ; tries++) {
     try {
-      r = await fetch(`/api${path}`, { method, headers: { 'X-App': 'meeting-notes', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual', ...options });
+      r = await fetch(`/api${path}`, { method, headers: { ...headersFor(owner), 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual', ...options });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
       throw new ApiError('No connection. Check your internet and try again.', 0);
@@ -58,6 +62,8 @@ async function request(method, path, body, options = {}) {
   return r;
 }
 export const api = async (method, path, body, options) => (await request(method, path, body, options)).json();
+export const signedIn = api('GET', '/me').then(got => Object.assign(me, got));
+signedIn.catch(() => {});
 /** Call `onText` with the whole answer each time that more of it is there. */
 export async function stream(path, body, onText, signal) {
   const reader = (await request('POST', path, body, { signal })).body.pipeThrough(new TextDecoderStream()).getReader();
@@ -132,7 +138,7 @@ export function menu(button, items) {
   box.addEventListener('keydown', keys);
   document.body.append(box);
   button.setAttribute('aria-expanded', 'true');
-  const b = button.getBoundingClientRect(), m = box.getBoundingClientRect();
+  const b = button.getBoundingClientRect(), m = { width: box.offsetWidth, height: box.offsetHeight };
   box.style.left = `${Math.max(12, Math.min(b.right - m.width, innerWidth - m.width - 12))}px`;
   box.style.top = `${b.bottom + 6 + m.height > innerHeight - 12 ? Math.max(12, b.top - m.height - 6) : b.bottom + 6}px`;
   document.addEventListener('pointerdown', outside, true);
@@ -159,6 +165,8 @@ export function askText({ title, text, value = '', label, button }) {
 export const clock = s => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
 export const length = s => (s < 60 ? `${Math.max(1, Math.round(s))} sec` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
 export const hour = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+/** The time of the last days, and the date of older meetings. */
+export const when = t => ((midnight(Date.now()) - midnight(t)) / 86_400_000 < 6.5 ? hour(t) : new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short' }));
 export const isArabic = text => (text.match(/[\u0600-\u06ff]/g)?.length ?? 0) > (text.match(/[a-z]/gi)?.length ?? 0);
 /** Many Arabic sentences begin with an English name, so the first letter does not tell the direction. */
 export const dirOf = text => (isArabic(text) ? 'rtl' : 'ltr');

@@ -1,5 +1,5 @@
 // The list of meetings, the start page and the page of one meeting. The recording itself is in room.js.
-import { $, action, announce, api, askText, clock, dayName, dirOf, el, failed, hour, icon, inOrder, isArabic, length, menu, onPhone, stream, toast } from './ui.js';
+import { $, action, announce, api, when, signedIn, askText, clock, dayName, dirOf, el, failed, hour, icon, inOrder, isArabic, length, menu, onPhone, stream, toast } from './ui.js';
 import { canRecord, canRecordMeeting, sendLeft } from './capture.js';
 import { line, now, onChange, room, start, Wave } from './room.js';
 import { onPad, sendPads, typed, unsavedPad } from './pads.js';
@@ -28,12 +28,12 @@ function drawList() {
   for (const m of rows) {
     const d = dayName(m.createdAt);
     if (d !== day) out.push(el('h2', {}, day = d));
-    out.push(el('a', { class: 'item', href: `#/${m.id}`, 'aria-current': m.id === open ? 'page' : null },
+    out.push(el('a', { class: 'item', href: `#/${m.id}${found?.get(m.id)?.tab ? `/${found.get(m.id).tab}` : ''}`, 'aria-current': m.id === open ? 'page' : null },
       el('span', { class: 'name', dir: dirOf(m.title), lang: isArabic(m.title) ? 'ar' : null }, m.title),
       el('span', { class: 'about' }, m.status === 'transcribing' ? [el('span', { class: 'spinner' }), 'Writing the notes']
-        : m.status === 'recording' ? (m.live ? [el('i', { class: 'dot' }), 'Recording in another tab'] : el('span', { class: 'open' }, 'Not finished')) : m.status === 'failed' ? el('span', { class: 'open' }, 'No text')
-          : `${hour(m.createdAt)}, ${length(m.duration)}`),
-      found?.get(m.id) && el('span', { class: 'match', dir: dirOf(found.get(m.id)) }, mark(found.get(m.id), $('search').value))));
+        : m.status === 'recording' ? (m.live ? [el('i', { class: 'dot' }), 'Recording in another tab'] : [`${when(m.createdAt)},`, el('span', { class: 'open' }, 'not finished')]) : m.status === 'failed' ? [`${when(m.createdAt)},`, el('span', { class: 'open' }, 'no text')]
+          : `${when(m.createdAt)}, ${length(m.duration)}`),
+      found?.get(m.id)?.text && el('span', { class: 'match', dir: dirOf(found.get(m.id).text) }, mark(found.get(m.id).text, $('search').value))));
   }
   if (!rows.length) out.push(el('p', { class: 'empty', role: 'status' }, found ? 'No meeting has these words.' : 'Your meetings come here. Only you can see them.'));
   list.replaceChildren(...out);
@@ -58,7 +58,7 @@ async function searchNow() {
   if (!q) { found = null; return drawList(); }
   const r = await api('GET', `/search?q=${encodeURIComponent(q)}`);
   if ($('search').value.trim() !== q) return;
-  found = new Map(r.found.map(f => [f.id, f.text]));
+  found = new Map(r.found.map(f => [f.id, f]));
   drawList();
 }
 function search() {
@@ -114,7 +114,7 @@ function home() {
   const title = el('input', { id: 'title', maxLength: 120, placeholder: 'Title (optional)', autocomplete: 'off', 'aria-label': 'Title of the meeting', dir: 'auto',
     onkeydown: e => { if (e.key === 'Enter') page.querySelector('.choice').click(); } });
   const language = el('select', { 'aria-label': 'Language of the notes', onchange: () => localStorage.setItem('language', language.value) },
-    ...[['auto', 'Notes: same language'], ['en', 'Notes: English'], ['ar', 'Notes: Arabic']].map(([v, t]) => el('option', { value: v, selected: v === saved.language }, t)));
+    ...[['auto', 'Notes: meeting language'], ['en', 'Notes: English'], ['ar', 'Notes: Arabic']].map(([v, t]) => el('option', { value: v, selected: v === saved.language }, t)));
   const problem = el('p', { id: 'problem', class: 'problem', role: 'alert', hidden: true });
   const go = kind => action(async () => {
     problem.hidden = true;
@@ -161,8 +161,8 @@ function home() {
 // ---------------------------------------------------------------- one meeting
 
 const WORDS = {
-  en: { summary: 'Summary', decisions: 'Decisions', tasks: 'Tasks', questions: 'Open questions', you: 'You' },
-  ar: { summary: 'الملخص', decisions: 'القرارات', tasks: 'المهام', questions: 'أسئلة مفتوحة', you: 'أنت' },
+  en: { summary: 'Summary', by: 'Written by AI from a recording. Check names, numbers and dates.', decisions: 'Decisions', tasks: 'Tasks', questions: 'Open questions', you: 'You' },
+  ar: { summary: 'الملخص', by: 'كتبها الذكاء الاصطناعي من تسجيل. راجع الأسماء والأرقام والتواريخ.', decisions: 'القرارات', tasks: 'المهام', questions: 'أسئلة مفتوحة', you: 'أنت' },
 };
 const wordsFor = n => WORDS[isArabic([...n.summary, ...n.decisions].join(' ')) ? 'ar' : 'en'];
 /** The name of the person from the address: sara.ali@example.com is Sara Ali. */
@@ -176,11 +176,14 @@ function asText(m, marked) {
   const task = t => [t.task, [isMe(t.owner) ? myName() : t.owner, t.due].filter(Boolean).join(ar ? '، ' : ', ')].filter(Boolean).join(' - ');
   return [h(m.title, '#'), ...(marked ? [''] : []), fullDate(m, ar),
     ...part(w.summary, n.summary.map(s => `- ${s}`)), ...part(w.tasks, n.tasks.map((t, i) => `- ${marked ? (m.ticks.includes(i) ? '[x] ' : '[ ] ') : ''}${task(t)}`)),
-    ...part(w.decisions, n.decisions.map(s => `- ${s}`)), ...part(w.questions, n.questions.map(s => `- ${s}`))].join('\n');
+    ...part(w.decisions, n.decisions.map(s => `- ${s}`)), ...part(w.questions, n.questions.map(s => `- ${s}`)), '', w.by].join('\n');
 }
 const transcriptText = m => m.transcript.map(s => `${m.names?.[s.who] ?? (s.who === 'You' ? myName() : s.who)} ${clock(s.start)}\n${s.text}`).join('\n\n');
-async function copy(text, message = 'Copied') {
+async function toClipboard(text) {
   try { await navigator.clipboard.writeText(text); } catch { throw new Error('The browser did not allow to copy. Click in the page and try again.'); }
+}
+async function copy(text, message = 'Copied') {
+  await toClipboard(text);
   toast(message, { ms: 1800 });
 }
 async function email(m) {
@@ -199,7 +202,7 @@ function download(name, text) {
 function notesView(m, fresh) {
   const n = m.notes;
   if (n?.empty) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'Nobody spoke in this recording'), el('p', {}, m.kind === 'online' ? 'If people did speak, the tab had no sound. Next time, keep "Also share tab audio" on.' : 'If people did speak, check the microphone of this computer.'));
-  if (!n) return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'The summary did not work'), el('p', {}, 'Your transcript is safe. You can try the summary again.'), el('button', { class: 'primary', onclick: action(() => again(m)) }, 'Write the summary'));
+  if (!n) return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'The notes were not written'), el('p', {}, 'Your transcript is safe. You can try again.'), el('button', { class: 'primary', onclick: action(() => again(m)) }, 'Write the notes'));
   const w = wordsFor(n), rtl = w === WORDS.ar;
   const part = (key, items) => items.length > 0 && el('section', { class: `part ${key}` }, el('h2', {}, w[key]), items);
   const list = items => (items.length ? [el('ul', {}, items.map(t => el('li', { dir: dirOf(t) }, inOrder(t))))] : []);
@@ -215,6 +218,21 @@ function notesView(m, fresh) {
     el('p', { class: 'checked', dir: 'ltr', lang: 'en' }, 'AI wrote these notes. Check names, numbers and dates before you send them.'));
 }
 
+/** A button that copies, and says so in its own place. */
+function copyButton(name, text, extra = {}) {
+  const words = el('span', { class: extra.wide ? 'wide' : '' }, name), b = el('button', { 'aria-label': name, title: name, class: 'copy', onclick: action(async () => {
+    await toClipboard(text());
+    b.style.minWidth = `${b.offsetWidth}px`;
+    b.firstChild.replaceWith(icon('check', 16));
+    words.textContent = 'Copied';
+    announce('Copied');
+    clearTimeout(timer);
+    timer = setTimeout(() => { b.firstChild.replaceWith(icon('copy', 16)); words.textContent = name; }, 1800);
+  }) }, icon('copy', 16), words);
+  let timer;
+  return b;
+}
+
 function transcriptView(m) {
   if (!m.transcript?.length) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'There is no text'), el('p', {}, 'Nobody spoke in this recording.'));
   const rename = action(async () => {
@@ -225,22 +243,29 @@ function transcriptView(m) {
     if (m.notes?.summary && others) toast('Saved. Write the notes again with this name?', { action: 'Write again', run: () => again(m).catch(failed), ms: 9000 });
   });
   const others = m.transcript.some(s => s.who === 'Others');
-  const box = el('div', { class: 'lines still' }, m.transcript.map(s => line(s, m.names)));
+  const box = el('div', { class: 'lines still all' }, m.transcript.map((s, i) => line(s, m.names, m.transcript[i - 1])));
   const filter = el('input', { type: 'search', dir: 'auto', placeholder: 'Find in the transcript', 'aria-label': 'Find in the transcript', oninput: () => {
     const q = filter.value.trim();
     let n = 0;
     [...box.children].forEach((p, i) => { const s = m.transcript[i], hit = !q || plain(s.text).includes(plain(q)); p.hidden = !hit; n += hit; p.querySelector('.said').replaceChildren(...(q ? pieces(s.text, [q]).map(([t, hit]) => (hit ? el('mark', {}, t) : t)) : inOrder(s.text))); });
     none.hidden = n > 0;
+    box.classList.toggle('all', !q);
   } });
   const none = el('p', { class: 'empty', role: 'status', hidden: true }, 'These words are not in the transcript.');
+  // Somebody came from the search: mark the words and go to the first one.
+  if (found?.get(m.id)?.tab === 'transcript') {
+    const q = $('search').value;
+    [...box.children].forEach((p, i) => { const parts = mark(m.transcript[i].text, q); if (parts.some(x => x instanceof Node)) p.querySelector('.said').replaceChildren(...parts); });
+    setTimeout(() => box.querySelector('mark')?.scrollIntoView({ block: 'center' }), 0);
+  }
   return el('div', {}, el('div', { class: 'tools' }, el('label', { class: 'search' }, filter), others && el('button', { onclick: rename }, icon('edit', 16), m.names?.Others ? 'Change the name' : 'Name the other person'),
-    el('button', { onclick: action(() => copy(transcriptText(m), 'Transcript copied')) }, icon('copy', 16), 'Copy')), box, none);
+    copyButton('Copy transcript', () => transcriptText(m))), box, none);
 }
 
 function padView(m) {
   const status = el('span', { class: 'quiet', role: 'status' });
   onPad(state => { status.textContent = state === 'Not saved' ? 'No connection. Your text is safe in this browser and is sent later.' : state; });
-  const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Your own notes. Only you see them. When you write the notes again, they are used too.', 'aria-label': 'Your own notes',
+  const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Only you see this text. To use it in the notes, click the button below.', 'aria-label': 'Your own notes',
     oninput: () => { m.pad = pad.value; typed(m.id, m.pad); } });
   return el('div', {}, pad, el('div', { class: 'tools' }, status, el('button', { onclick: action(async () => { await sendPads(); await again(m); }) }, icon('again', 16), 'Write the notes again with this')));
 }
@@ -298,12 +323,22 @@ function askBox(m) {
   // On a phone the whole window scrolls, on a computer only the page.
   const scroller = () => (page.scrollHeight > page.clientHeight + 1 ? page : document.scrollingElement);
   const toEnd = () => { const s = scroller(); s.scrollTop = s.scrollHeight; };
-  const bubble = (role, content) => el('div', { class: `bubble ${role}`, dir: typeof content === 'string' ? dirOf(content) : null }, typeof content === 'string' ? inOrder(content) : content);
+  /** Lines that begin with "- " are a list. */
+  const rich = text => {
+    const out = [];
+    for (const row of text.trim().split('\n')) {
+      const item = row.match(/^\s*[-*•] +(.+)/)?.[1], last = out.at(-1);
+      if (item) (last?.tagName === 'UL' ? last : out[out.push(el('ul')) - 1]).append(el('li', { dir: dirOf(item) }, inOrder(item)));
+      else if (row.trim() || (last && last.tagName !== 'UL')) out.push(el('div', { dir: dirOf(row) }, row ? inOrder(row) : el('br')));
+    }
+    return out;
+  };
+  const bubble = (role, content) => el('div', { class: `bubble ${role}`, dir: typeof content === 'string' ? dirOf(content) : null }, typeof content !== 'string' ? content : role === 'user' ? inOrder(content) : rich(content));
   const reply = q => el('div', { class: 'reply' }, bubble('assistant', q.content), el('button', { class: 'round', 'aria-label': 'Copy the answer', title: 'Copy', onclick: action(() => copy(q.content)) }, icon('copy', 16)));
   let wait = null;
   talk.draw = more => {
     const s = scroller(), low = s.scrollHeight - s.scrollTop - s.clientHeight < 160;
-    if (more && wait?.isConnected) { wait.textContent = talk.coming; wait.dir = dirOf(talk.coming); }
+    if (more && wait?.isConnected) { wait.replaceChildren(...rich(talk.coming)); wait.dir = dirOf(talk.coming); }
     else {
       wait = talk.coming === null ? null : bubble('assistant', talk.coming || el('span', { class: 'dots', role: 'img', 'aria-label': 'Thinking' }, el('i'), el('i'), el('i')));
       log.replaceChildren(...talk.items.map(q => (q.role === 'user' ? bubble('user', q.content) : reply(q))), ...(wait ? [wait] : []));
@@ -366,7 +401,7 @@ function meetingView(m, tab, fresh) {
       el('a', { class: 'back', href: '#/' }, icon('back', 18), 'Meetings'),
       el('h1', { class: 'hidden' }, m.title), title,
       el('div', { class: 'meta' }, el('span', { class: 'on-screen' }, `${dayName(m.createdAt, true)}, ${hour(m.createdAt)}`), el('span', { class: 'on-paper', dir: m.notes?.summary && wordsFor(m.notes) === WORDS.ar ? 'rtl' : 'ltr' }, fullDate(m, m.notes?.summary && wordsFor(m.notes) === WORDS.ar)), m.duration && el('span', {}, length(m.duration)),
-        el('div', { class: 'actions' }, has && el('button', { 'aria-label': 'Copy notes', title: 'Copy notes', onclick: action(() => copy(asText(m), 'Notes copied')) }, icon('copy', 16), el('span', { class: 'wide' }, 'Copy notes')),
+        el('div', { class: 'actions' }, has && copyButton('Copy notes', () => asText(m), { wide: true }),
           el('button', { class: 'round', 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: e => more(e, m) }, icon('more', 20)))),
       ready && tabs),
     el('div', { id: 'panel', role: ready ? 'tabpanel' : null, 'aria-labelledby': ready ? `tab-${tab || 'notes'}` : null }, ready ? (tab === 'transcript' ? transcriptView(m) : tab === 'mine' ? padView(m) : notesView(m, fresh)) : stateView(m)),
@@ -382,7 +417,7 @@ function stateView(m) {
       el('button', { class: 'primary', onclick: action(async () => { await api('POST', `/meetings/${m.id}/finish`, {}); await load(); await show(); }) }, 'Write the notes from the saved part'));
   }
   return el('div', { class: 'writing' }, el('div', { class: 'writing-top' }, el('span', { class: 'spinner big' }), el('div', {}, el('h2', { id: 'step', role: 'status' }, 'Writing the last words'), el('p', { id: 'step-text' }, 'This takes some seconds.'))),
-    el('div', { class: 'ghost', 'aria-hidden': 'true' }, el('i'), el('i'), el('i'), el('i'), el('i'), el('i')), el('div', { id: 'text', class: 'lines still' }));
+    el('div', { class: 'ghost', 'aria-hidden': 'true' }, el('i'), el('i'), el('i'), el('i'), el('i'), el('i')), el('div', { id: 'text', class: 'lines still all' }));
 }
 
 /** While the notes are written: show the text that is there, and go to the notes when they are ready. */
@@ -402,7 +437,7 @@ function follow(m) {
         return show(true);
       }
       lines = got.transcript ?? (live.lines.length ? live.lines : lines);
-      $('text').replaceChildren(...lines.slice(-6).map(s => line(s, m.names)));
+      $('text').replaceChildren(...lines.slice(-6).map((s, i, all) => line(s, m.names, all[i - 1])));
       const left = Math.max(0, m.duration - live.upto), slow = Date.now() - began > 4000;
       const say = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
       say('step', got.transcript ? 'Writing the notes' : live.ready ? 'Writing the last words' : 'Starting the speech server');
@@ -502,7 +537,7 @@ document.addEventListener('visibilitychange', () => {
 
 show();
 load().catch(failed);
-api('GET', '/me').then(me => { person = me; $('account').textContent = me.email[0]; limit(); }, () => {});
+signedIn.then(me => { person = me; $('account').textContent = me.email[0]; limit(); }, () => {});
 warm();
 
 /** Sound that an earlier page could not send, for example after a crash. */

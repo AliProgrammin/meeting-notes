@@ -456,7 +456,9 @@ class Job:
     def finish(self):
         self.over = True
         self.thread.join(20)
-        if not self.gone:
+        if self.gone or self.bucket.get_json(self.job_key) is None:
+            self.bucket.delete(self.bucket.keys(f"audio/{self.name}/") + [f"{self.base}/live.json"])  # the person deleted it
+        else:
             self.bucket.put_json(f"{self.base}/transcript.json", {"segments": self.meeting.text.lines, "duration": round(self.meeting.seconds())})
             self.bucket.delete(self.bucket.keys(f"audio/{self.name}/") + [f"{self.base}/live.json"])
         self.bucket.delete([self.job_key, self.claim_key])
