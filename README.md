@@ -60,7 +60,7 @@ The code is in [web/](web/). To run your own, see [AGENTS.md](AGENTS.md#website)
 
 | | App | Website |
 | --- | --- | --- |
-| Sound | Stays on your computer | Goes to the server of the team, and is deleted when the transcript is ready |
+| Sound | Stays on your computer | Goes to the server of the team, and is deleted when the transcript is ready. If your tab closes or loses its connection, your browser and the server keep it for some days, so that nothing is lost. |
 | Transcript and summary | Stay on your computer. If you select a cloud provider for summaries, it gets the text. | Stay on the server until you delete them. An AI service gets the text to write the summary. |
 | Who can see a meeting | You | You, and the people who manage the server |
 | Usage analytics | None | None |

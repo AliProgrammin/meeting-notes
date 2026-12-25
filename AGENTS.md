@@ -122,6 +122,8 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 The page sends the sound in pieces of 2.5 seconds. A speech server, which starts when somebody opens the page, writes the text while people talk. After the end, only the last seconds remain. Then the website writes the notes, and the sound is deleted.
 
+No sound may get lost. Each piece stays in the browser until the server has it. When a tab closes or loses its network, the website writes the notes of the part that it has and keeps that sound for 7 days (`cut` in `meeting.json`). The rest of the sound then opens the meeting again, and all of it is written again.
+
 | Part | File |
 | --- | --- |
 | Server, access rules, monthly limit of hours | [server.mjs](web/server.mjs) |
@@ -129,6 +131,8 @@ The page sends the sound in pieces of 2.5 seconds. A speech server, which starts
 | Notes and answers through an OpenAI-compatible gateway | [notes.mjs](web/notes.mjs) |
 | Sound of the meeting tab and the microphone | [public/capture.js](web/public/capture.js) |
 | The page during a recording | [public/room.js](web/public/room.js) |
+| Typed notes, which wait in the browser until they are saved | [public/pads.js](web/public/pads.js) |
+| Search that knows the spellings of Arabic, for the page and the server | [public/words.js](web/public/words.js) |
 | List, start page and the page of a meeting | [public/app.js](web/public/app.js) |
 | Elements, menus, messages and calls to the server | [public/ui.js](web/public/ui.js) |
 | Live speech to text, on a server that deletes itself after 4 minutes with no work | [worker/worker.py](web/worker/worker.py) |
