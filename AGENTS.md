@@ -25,8 +25,8 @@ You need no clone and no build. The scripts look at the computer, select the mod
    ```
 
 3. Tell the person the result: the models and the size of the download. If the script says `STOP`, give the reason and do not work around it. The [website](README.md#website) is the other way.
-4. Run the same command without `--check` (Windows: `-Check`). It downloads 2 to 4 GB, so give it time or run it in the background. On Ubuntu and Debian, `sudo` can ask for the password of the person. Without `sudo` rights, the script takes the AppImage.
-5. Open the app: `open -a "Meeting Notes"` on a Mac, **Meeting Notes** in the Start menu on Windows, or `meeting-notes` on Linux.
+4. Run the same command without `--check` (Windows: `-Check`). It downloads 2 to 4 GB, so give it time or run it in the background. On Linux, the script uses the system package only if it can be an administrator without a password from you. If not, it installs the AppImage for this person only, which needs no password.
+5. Open the app: `open -a "Meeting Notes"` on a Mac, **Meeting Notes** in the Start menu on Windows, or on Linux the command that the script prints at the end.
 6. The person does this part, because the computer asks for permission: finish the welcome steps and allow the microphone. On a Mac, also allow system audio. Do not click permission windows for them.
 7. For Arabic: in **Settings > Transcription**, select **Local Whisper** and then the model that the script named.
 8. Check it together: record 20 seconds while a video plays, stop, and look for the text. Tell the person to get the consent of the others before each recording.
@@ -48,7 +48,7 @@ The script also says when the computer is busy at this moment. If it is always b
 | `STOP: This Mac has an Intel chip`, an ARM or old processor, or less than 7 GB of memory | The app cannot run here. Use the website. |
 | `The app is not at ...` on Windows, or Windows blocks the app | A security program removed or blocked it, because the app has no paid certificate. Ask the IT team. Do not turn off the protection. |
 | macOS says that it cannot check the app (only after a download with the browser) | **System Settings > Privacy & Security > Open Anyway** |
-| The AppImage does not start and names `libfuse` | Start it with `--appimage-extract-and-run`, or install `libfuse2` |
+| The AppImage does not start and names `libfuse` | Start it with the command that the script printed at the end |
 
 To remove the app: Windows **Settings > Apps**; Mac: move it to the Trash; Linux: `sudo apt remove meeting-notes`, or delete `~/.local/bin/meeting-notes`. The meetings stay in the data folder. Delete that folder only if the person asks for it.
 

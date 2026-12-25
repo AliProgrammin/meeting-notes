@@ -40,7 +40,9 @@ elif [ "$SYSTEM" = Linux ]; then
   LOAD=$(cut -d' ' -f1 /proc/loadavg)
   GPU=$( (lspci 2>/dev/null || true) | grep -iE 'vga|3d controller' | grep -oiE 'nvidia|radeon rx' | head -1 || true)
   DATA="${XDG_DATA_HOME:-$HOME/.local/share}/co.meetingnotes.desktop"
-  if command -v apt-get >/dev/null && { [ "$(id -u)" = 0 ] || command -v sudo >/dev/null; }; then FILE=Meeting-Notes-linux.deb; else FILE=Meeting-Notes-linux.AppImage; fi
+  # The package needs an administrator. An AI assistant cannot type a password, so it gets the AppImage.
+  admin() { [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null || { [ -t 0 ] && id -nG | grep -qwE "sudo|admin|wheel"; }; }
+  if command -v apt-get >/dev/null && admin; then FILE=Meeting-Notes-linux.deb; else FILE=Meeting-Notes-linux.AppImage; fi
 else
   stop "This script is for Mac and Linux. On Windows use install.ps1."
 fi
@@ -76,8 +78,9 @@ awk -v l="$LOAD" -v c="$CORES" 'BEGIN {exit !(l > c)}' && echo "Note: this compu
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+BAR=--progress-bar; [ -t 2 ] || BAR=-sS
 echo "Downloading the app..."
-curl -fL --retry 3 --progress-bar -o "$WORK/$FILE" "$BASE/$FILE"
+curl -fL --retry 3 $BAR -o "$WORK/$FILE" "$BASE/$FILE"
 curl -fsSL --retry 3 -o "$WORK/sums" "$BASE/SHA256SUMS.txt"
 WANT=$(awk -v f="$FILE" '$2 == f {print $1}' "$WORK/sums")
 [ -n "$WANT" ] && [ "$(sha "$WORK/$FILE")" = "$WANT" ] || stop "The downloaded app is not the published one. Nothing was installed."
@@ -100,8 +103,10 @@ elif [ "${FILE##*.}" = deb ]; then
 else
   mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
   install -m 755 "$WORK/$FILE" "$HOME/.local/bin/meeting-notes"
-  printf '[Desktop Entry]\nType=Application\nName=Meeting Notes\nExec="%s"\nCategories=Office;\n' "$HOME/.local/bin/meeting-notes" > "$HOME/.local/share/applications/meeting-notes.desktop"
-  OPEN="$HOME/.local/bin/meeting-notes"
+  # Without the FUSE 2 library, an AppImage must unpack itself at each start.
+  RUN=""; PATH="$PATH:/sbin:/usr/sbin" ldconfig -p | grep -q "libfuse.so.2" || RUN="env APPIMAGE_EXTRACT_AND_RUN=1 "
+  printf '[Desktop Entry]\nType=Application\nName=Meeting Notes\nExec=%s"%s"\nCategories=Office;\n' "$RUN" "$HOME/.local/bin/meeting-notes" > "$HOME/.local/share/applications/meeting-notes.desktop"
+  OPEN="$RUN$HOME/.local/bin/meeting-notes"
 fi
 
 # get <address> <file> <check>: the check is a SHA-256, or bytes:<size>. A stopped download goes on where it stopped.
@@ -110,7 +115,7 @@ get() {
   if [ -f "$2" ] && good "$2" "$3"; then echo "Have $(basename "$2")"; return; fi
   echo "Downloading $(basename "$2")..."
   mkdir -p "$(dirname "$2")"
-  curl -fL --retry 5 --progress-bar -C - -o "$2.part" "$1"
+  curl -fL --retry 5 $BAR -C - -o "$2.part" "$1"
   good "$2.part" "$3" || { rm -f "$2.part"; stop "$(basename "$2") is damaged. Run this again."; }
   mv "$2.part" "$2"
 }

@@ -28,7 +28,7 @@ The app has no paid certificate, so your computer warns you one time for each ve
 
 - **Windows:** click **More info**, then **Run anyway**. If there is no such button, your company blocks it: use the website.
 - **Mac:** drag the app to **Applications** and open it. Click **Done** in the warning. Then open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
-- **Linux:** run `sudo apt install ./Meeting-Notes-linux.deb`. For the AppImage, run `chmod +x` on the file and open it.
+- **Linux:** run `sudo apt install ./Meeting-Notes-linux.deb`. For the AppImage, run `chmod +x` on the file and open it. If it names `libfuse`, start it with `--appimage-extract-and-run`.
 
 Allow the microphone (on a Mac also system audio) when the app asks. The app then downloads its AI models, so stay online.
 
