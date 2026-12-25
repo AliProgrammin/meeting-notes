@@ -27,6 +27,7 @@ const STALLED = 120_000; // the speech server gives a silent recording back afte
 const LEFT = 3 * 60_000; // the tab of the recording was closed
 const ABANDONED = 5 * 3600_000; // no sign of the tab: it can still come back with sound, for example after a long loss of the network
 const LIVE = 15_000;
+const KEEP_SOUND = 7 * 86_400_000; // of a recording that was cut off: the rest can still come from the computer of the person
 const MAX_AT_ONCE = 3; // recordings of one person
 const MAX_PIECES = 7000; // of one part: more than 4 hours
 const MAX_QUESTIONS = 300; // calls of the model for one person on one day
@@ -93,7 +94,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
   const save = (user, m) => store.putJson(`${base(user, m.id)}/meeting.json`, m);
   const change = (user, id, run) => alone(id, async () => { const m = await meeting(user, id); await run(m); await save(user, m); return m; });
   const usedSeconds = async () => (await store.keys(`usage/${month()}/`)).reduce((n, k) => n + Number(k.split('-').at(-1)), 0);
-  const job = (user, id, finished) => store.putJson(`jobs/${user}/${id}.json`, { finished });
+  const job = (user, id, finished, keep) => store.putJson(`jobs/${user}/${id}.json`, { finished, ...(keep && { keep }) });
 
   /** Somebody will record soon: start the speech server, because it needs about half a minute. */
   async function warm() {
@@ -126,7 +127,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
 
   async function piece(req, user, id, part, n) {
     const m = await meeting(user, id);
-    if (m.status !== 'recording') throw new HttpError(409, 'This recording is finished.');
+    if (m.status !== 'recording') await openAgain(user, m);
     if (Number(n) >= MAX_PIECES) throw new HttpError(413, 'This recording is too long.');
     const data = await body(req, MAX_PIECE);
     if (data.length) await store.put(`${sound(user, id)}/${part}/${n.padStart(6, '0')}.webm`, data);
@@ -135,6 +136,21 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     sounded.set(id, Date.now());
     heard.set(id, Date.now());
     return { saved: data.length };
+  }
+
+  /** The network of a recording came back after its notes were written: write them again, with all of the sound. */
+  async function openAgain(user, { id, cut, status }) {
+    if (!cut) throw new HttpError(409, 'This recording is finished.');
+    if (status === 'transcribing') throw new HttpError(503, 'The notes of the first part are being written. Send this later.');
+    await change(user, id, async m => {
+      if (m.status === 'recording') return;
+      if (!(await store.keys(`${sound(user, id)}/`)).length) throw new HttpError(409, 'This recording is finished.');
+      await store.putJson(`pending/${user}/${id}`, { at: Date.now() });
+      await store.remove([`usage/${m.finishedAt.slice(0, 7)}/${id}-${m.duration}`, ...['transcript', 'notes', 'before', 'ticks'].map(f => `${base(user, id)}/${f}.json`)]);
+      for (const old of ['cut', 'duration', 'finishedAt', 'notesError', 'error']) delete m[old];
+      m.status = 'recording';
+    });
+    sounded.delete(id);
   }
 
   const finish = (user, id, { seconds, pad, here } = {}) => alone(id, async () => {
@@ -146,8 +162,9 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     if (!pieces.length) throw new HttpError(409, 'This recording has no sound.');
     const perPart = Object.values(Object.groupBy(pieces, k => k.split('/').at(-2))).map(k => k.length);
     seconds = Math.max(1, Math.min(MAX_SECONDS, Math.round(Number(seconds) || Math.max(...perPart) * 3)));
-    Object.assign(m, { status: 'transcribing', duration: seconds, finishedAt: new Date().toISOString() });
-    await Promise.all([store.putJson(`usage/${month()}/${id}-${seconds}`, {}), store.putJson(`pending/${user}/${id}`, { at: Date.now() }), save(user, m), job(user, id, true)]);
+    // Without the page of the recording, some sound can still wait on the computer of the person.
+    Object.assign(m, { status: 'transcribing', duration: seconds, finishedAt: new Date().toISOString(), ...(!here && { cut: true }) });
+    await Promise.all([store.putJson(`usage/${month()}/${id}-${seconds}`, {}), store.putJson(`pending/${user}/${id}`, { at: Date.now() }), save(user, m), job(user, id, true, m.cut)]);
     return m;
   });
 
@@ -169,6 +186,10 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     const keys = await store.keys('meetings/'), folder = k => k.slice(0, k.lastIndexOf('/'));
     const real = new Set(keys.filter(k => k.endsWith('/meeting.json')).map(folder));
     await store.remove(keys.filter(k => !real.has(folder(k))));
+    for (const [id, all] of Object.entries(Object.groupBy(await store.keys('audio/'), k => k.split('/').slice(1, 3).join('/')))) {
+      const m = await store.getJson(`meetings/${id}/meeting.json`);
+      if (!m || (m.status !== 'recording' && Date.now() - Date.parse(m.finishedAt) > KEEP_SOUND)) await store.remove(all);
+    }
   }
   async function tick() {
     if (busy) return;
@@ -195,8 +216,8 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     if (!m) return store.remove([key]);
     if (m.status === 'recording') {
       // The tab was closed, or the computer sleeps. After some time nobody comes back: write the notes of the sound that is there.
-      const last = heard.get(id) ?? born, { left = 0 } = await store.getJson(key) ?? {};
-      if (Date.now() - last < (left >= last ? LEFT : ABANDONED)) return;
+      const last = heard.get(id) ?? 0, { left = 0 } = await store.getJson(key) ?? {};
+      if (Date.now() - (Math.max(last, left) || born) < (left > last ? LEFT : ABANDONED)) return;
       if ((await store.keys(`${sound(user, id)}/`)).length) await finish(user, id);
       else await removeMeeting(user, id);
       return;
@@ -207,7 +228,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
       // The start signal can get lost, for example when no server was free. Send it again each 5 minutes.
       if (Date.now() - pending.at > 300_000) {
         await store.putJson(key, { ...pending, at: Date.now() });
-        await job(user, id, true);
+        await job(user, id, true, m.cut);
       }
       return;
     }
@@ -335,6 +356,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     if (action === 'live' && is('GET')) return live(user, id, Number(url.searchParams.get('from')) || 0);
     if (action === 'finish' && is('POST')) return finish(user, id, await json(req, MAX_PAD * 4));
     if (action === 'left' && is('POST')) {
+      heard.delete(id);
       if (m.status === 'recording') await store.putJson(`pending/${user}/${id}`, { at: Date.now(), left: Date.now() });
       return { saved: true };
     }

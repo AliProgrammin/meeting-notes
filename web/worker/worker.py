@@ -393,14 +393,14 @@ class Job:
         self.bucket, self.name, self.tries = bucket, name, tries
         self.base, self.job_key, self.claim_key = f"meetings/{name}", f"jobs/{name}.json", f"claims/{name}.json"
         self.meeting = Meeting(bucket.get_json(f"{self.base}/live.json"))
-        self.gone = self.over = False
+        self.gone = self.over = self.lost = False
         self.saved, self.wrote = None, 0.0
         self.news = time.time()
         self.thread = threading.Thread(target=self.bring, daemon=True)
         self.thread.start()
 
     def bring(self):
-        looked = claimed = time.time()
+        looked = self.claimed = time.time()
         first = True
         while not self.over:
             try:
@@ -416,22 +416,36 @@ class Job:
                     while (data := self.bucket.get(f"audio/{self.name}/{p.name}/{p.next:06d}.webm")) is not None:
                         p.feed(data)
                         self.news = time.time()
+                        if not self.hold():
+                            return
                 if job.get("finished", True):  # all pieces were there before the page said so
                     for p in list(self.meeting.parts.values()):
                         p.close()
                     self.meeting.finished = True
                     self.news = time.time()
-                if time.time() - claimed > CLAIM_SECONDS / 3:
-                    self.bucket.put_json(self.claim_key, {"by": ME, "at": time.time(), "tries": self.tries})
-                    claimed = time.time()
+                if not self.hold():
+                    return
             except Exception:  # noqa: BLE001 - the network can fail for a moment
                 traceback.print_exc()
                 time.sleep(2)
             time.sleep(0.25 if self.meeting.finished else 0.5)
 
+    def hold(self):
+        """Say again that this server owns the recording. False when another one took it."""
+        if time.time() - self.claimed > CLAIM_SECONDS / 3:
+            if (self.bucket.get_json(self.claim_key) or {}).get("by", ME) != ME:
+                self.over = self.lost = True
+                print("lost", self.name[-8:], flush=True)
+                return False
+            self.bucket.put_json(self.claim_key, {"by": ME, "at": time.time(), "tries": self.tries})
+            self.claimed = time.time()
+        return True
+
     def step(self, speech):
         """True while there is work."""
         worked = self.meeting.step(speech)
+        if self.lost:
+            return False
         if self.meeting.complete():
             self.finish()
         elif not self.meeting.finished and time.time() - self.news > STALL_SECONDS:
@@ -449,24 +463,28 @@ class Job:
 
     def save(self):
         state = json.dumps(self.meeting.state(), ensure_ascii=False)
-        if state != self.saved and not self.gone:
+        if state != self.saved and not self.gone and not self.lost:
             self.bucket.put_json(f"{self.base}/live.json", self.meeting.state())
             self.saved, self.wrote = state, time.time()
 
     def finish(self):
         self.over = True
         self.thread.join(20)
-        if self.gone or self.bucket.get_json(self.job_key) is None:
+        job = self.bucket.get_json(self.job_key)
+        if self.gone or job is None:
             self.bucket.delete(self.bucket.keys(f"audio/{self.name}/") + [f"{self.base}/live.json"])  # the person deleted it
         else:
             self.bucket.put_json(f"{self.base}/transcript.json", {"segments": self.meeting.text.lines, "duration": round(self.meeting.seconds())})
-            self.bucket.delete(self.bucket.keys(f"audio/{self.name}/") + [f"{self.base}/live.json"])
+            # A recording that was cut off can still get the rest of its sound. The website deletes this sound later.
+            self.bucket.delete(([] if job.get("keep") else self.bucket.keys(f"audio/{self.name}/")) + [f"{self.base}/live.json"])
         self.bucket.delete([self.job_key, self.claim_key])
         print("done", self.name[-8:], round(self.meeting.seconds()), "s", flush=True)
 
     def leave(self, delete_job=False):
         self.over = True
         self.thread.join(20)
+        if self.lost:
+            return
         self.bucket.delete([self.claim_key] + ([self.job_key] if delete_job else []))
 
     def fail(self, error):

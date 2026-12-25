@@ -49,6 +49,13 @@ async function load() {
   for (const m of meetings) if (waited.has(m.id) && m.status === 'ready' && !location.hash.startsWith(`#/${m.id}`)) toast(`The notes are ready: ${short(m.title)}`, { action: 'Open', run: () => { location.hash = `#/${m.id}`; }, ms: 9000 });
 }
 const short = t => (t.length > 40 ? `${t.slice(0, 40)}...` : t);
+// A recording of another tab or device ends without a sign to this page.
+setInterval(async () => {
+  if (document.hidden || !visible().some(m => m.status === 'recording')) return;
+  await load().catch(() => {});
+  const m = visible().find(x => x.id === shown?.id);
+  if (m && shown.status === 'recording' && location.hash.startsWith(`#/${m.id}`) && (m.status !== 'recording' || !m.live !== !shown.live)) show();
+}, 8000);
 setInterval(() => { if (!document.hidden && visible().some(m => m.status === 'transcribing' && !location.hash.startsWith(`#/${m.id}`))) load().catch(() => {}); }, 4000);
 
 let searching = null;
@@ -541,6 +548,17 @@ signedIn.then(me => { person = me; $('account').textContent = me.email[0]; limit
 warm();
 
 /** Sound that an earlier page could not send, for example after a crash. */
-const rescue = () => sendLeft().then(n => { if (n) { toast('Sound of an earlier recording is saved now.'); load().catch(() => {}); } }, () => {});
+let rescuing = null;
+const rescue = () => {
+  clearTimeout(rescuing);
+  sendLeft().then(async ({ saved, lost, waits }) => {
+    if (waits) rescuing = setTimeout(rescue, 15_000);
+    if (lost) toast('Some sound of an earlier recording came too late. Its meeting is already finished.', { kind: 'error' });
+    if (!saved) return;
+    toast('The rest of an earlier recording is saved now. Its notes come soon.');
+    await load();
+    if (shown?.status !== 'transcribing' && meetings.some(m => m.id === shown?.id && m.status !== shown.status)) { shown = null; show(); }
+  }).catch(() => {});
+};
 rescue();
 addEventListener('online', rescue);

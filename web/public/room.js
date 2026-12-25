@@ -77,7 +77,10 @@ async function begin({ kind, title, language }) {
   now = { r, meeting, kind, lines: [], draft: [], ready: false, pad: '', quiet: performance.now(), wave: new Wave(3, kind === 'room'), mini: null, ended: null, noMic: !mic };
   r.addEventListener('limit', () => { toast('Four hours is the longest recording. The notes are coming.'); finish().catch(failed); });
   r.addEventListener('meeting-ended', tabClosed);
+  r.addEventListener('mic-gone', () => { now.looking = true; state(); });
+  r.addEventListener('mic-back', () => { now.looking = false; state(); });
   r.addEventListener('mic-lost', () => {
+    now.looking = false;
     now.noMic = true;
     if (r.silent) r.setPaused(true);
     else toast('Your microphone went away. Only the others are recorded now.', { kind: 'error' });
@@ -121,8 +124,11 @@ function tabClosed() {
 function goOn() { clearInterval(now.countdown); now.ended = null; now.quiet = performance.now(); now.r.setPaused(false); state(); }
 async function useMic() {
   const n = now;
+  if (n.opening) return;
   let mic;
-  try { mic = await openMic(); } catch { throw new Error('The browser cannot use a microphone. Connect one, or allow it for this website, then try again.'); }
+  n.opening = true;
+  try { mic = await openMic(); } catch { throw new Error('The browser cannot use a microphone. Connect one, or allow it for this website, then try again.'); } finally { n.opening = false; }
+  if (now !== n || n.r.stopped || n.r.streams.mic) return mic.getTracks().forEach(t => t.stop());
   const was = n.r.silent;
   n.r.useMic(mic);
   n.noMic = false;
@@ -188,6 +194,7 @@ function beat() {
 function hintText(n) {
   if (n.r.signedOut) return ['Your sign-in ended. Open this website in a new tab, sign in, and keep this tab open. Nothing is lost.', 'warn'];
   if (n.saving) return n.r.offline || n.cannotEnd ? ['No connection. The last sound waits on this computer. Keep this tab open.', 'warn'] : ['Saving the last seconds', 'busy'];
+  if (n.looking) return ['Your microphone went away. Looking for another one.', 'warn'];
   if (n.ended !== null || n.r.silent) return null;
   if (n.r.offline) return ['No connection. The recording goes on, and the text comes later. Keep this tab open.', 'warn'];
   if (n.r.paused) return ['Paused. Nothing is recorded.', ''];
@@ -270,7 +277,7 @@ const waiting = n => el('div', { class: 'waiting' }, el('div', { class: 'dots', 
 function controls(n, small) {
   const b = (name, i, text, run, kind = '', { short, ...extra } = {}) => el('button', { class: `control ${kind}`, title: text, 'aria-label': text, 'data-control': name, onclick: run, ...extra }, icon(i), small ? short && el('span', {}, short) : el('span', {}, text));
   return [
-    b('pause', n.r.paused ? 'play' : 'pause', n.r.paused ? 'Resume' : 'Pause', () => { n.r.setPaused(!n.r.paused); state(); }),
+    !(n.r.silent && n.noMic) && b('pause', n.r.paused ? 'play' : 'pause', n.r.paused ? 'Resume' : 'Pause', () => { n.r.setPaused(!n.r.paused); state(); }),
     n.noMic && b('mute', 'mic', 'Use my microphone', action(useMic)),
     !n.noMic && n.kind === 'online' && b('mute', n.r.muted ? 'off' : 'mic', n.r.muted ? 'Unmute me' : 'Mute me', () => { n.r.setMuted(!n.r.muted); state(); }, n.r.muted ? 'on' : ''),
     !small && !onPhone && 'documentPictureInPicture' in window && b('mini', 'window', 'Small window', action(openMini)),
@@ -282,7 +289,7 @@ function controls(n, small) {
 function state() {
   const n = now;
   if (!n) return;
-  const silent = n.r.silent && !n.saving && n.ended === null;
+  const silent = n.r.silent && !n.looking && !n.saving && n.ended === null;
   let refocus = $('over')?.contains(document.activeElement) && 'pause';
   for (const box of document.querySelectorAll('[data-controls]')) {
     const had = box.contains(document.activeElement) ? document.activeElement.dataset.control : null;
@@ -290,7 +297,7 @@ function state() {
     box.replaceChildren(...(n.ended === null && !silent ? controls(n) : []).filter(Boolean));
     for (const b of box.children) b.disabled = !!n.saving;
   }
-  const look = [n.ended === null, n.r.paused, n.r.muted, n.noMic, n.saving].join();
+  const look = [n.ended === null, n.r.paused, n.r.muted, n.noMic, n.saving, silent].join();
   if (n.mini && n.miniLook !== look) {
     n.miniLook = look;
     const had = n.mini.document.activeElement?.dataset.control;
@@ -301,7 +308,7 @@ function state() {
   const over = $('over');
   if (over) {
     over.hidden = n.ended === null && !silent;
-    const kind = silent ? 'silent' : 'ended';
+    const kind = silent ? 'silent' : `ended ${n.noMic}`;
     if (over.dataset.kind !== kind) { over.dataset.kind = kind; over.replaceChildren(); }
     if (silent && !over.firstChild) {
       over.append(el('div', {}, el('strong', {}, 'Nothing is recorded now'), el('p', {}, 'The microphone went away. Everything until then is saved.')),

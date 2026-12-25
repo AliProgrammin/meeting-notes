@@ -258,7 +258,8 @@ test('another tab cannot end or delete a recording that runs, and a closed tab g
   await t.call('POST', `/api/meetings/${m.id}/left`);
   await t.app.tick();
   assert.equal((await t.call('GET', `/api/meetings/${m.id}`)).body.status, 'recording');
-  t.app.heard.set(m.id, Date.now() - 4 * 60_000);
+  const user = await userOf(t.store);
+  await t.store.putJson(`pending/${user}/${m.id}`, { at: 0, left: Date.now() - 4 * 60_000 });
   await t.app.tick();
   assert.equal((await t.call('GET', `/api/meetings/${m.id}`)).body.status, 'transcribing');
 });
@@ -284,4 +285,38 @@ test('the hours come from the sound, one person has at most 3 recordings at once
   await t2.store.putJson('meetings/u/gone/transcript.json', { segments: [] });
   await t2.app.tick();
   assert.deepEqual(await t2.store.keys('meetings/'), []);
+});
+
+test('sound that comes after the notes of a cut recording opens the meeting again, and nothing is lost', async () => {
+  const t = await start();
+  const { body: m } = await t.call('POST', '/api/meetings', { body: { title: 'Budget' } });
+  const send = n => t.call('PUT', `/api/meetings/${m.id}/audio/mic-0/${n}`, { body: sound });
+  await send(0);
+  await t.call('POST', `/api/meetings/${m.id}/left`);
+  assert.equal((await t.call('GET', '/api/meetings')).body.meetings[0].live, undefined); // at once, not after 15 seconds
+  await t.call('POST', `/api/meetings/${m.id}/finish`, { body: {} });
+  const user = await userOf(t.store);
+  assert.deepEqual(await t.store.getJson(`jobs/${user}/${m.id}.json`), { finished: true, keep: true });
+  assert.equal((await send(1)).status, 503);
+  await transcribe(t, m.id);
+  await t.app.tick();
+  assert.equal((await t.call('GET', `/api/meetings/${m.id}`)).body.status, 'ready');
+
+  assert.equal((await send(1)).status, 200);
+  const { body: open } = await t.call('GET', `/api/meetings/${m.id}`);
+  assert.deepEqual([open.status, open.title, open.transcript, open.notes], ['recording', 'Budget', null, null]);
+  assert.deepEqual(await t.store.keys('usage/'), []);
+  assert.equal((await t.store.keys('audio/')).length, 2);
+  await t.call('POST', `/api/meetings/${m.id}/left`);
+  assert.equal((await t.call('POST', `/api/meetings/${m.id}/finish`, { body: {} })).body.status, 'transcribing');
+});
+
+test('the kept sound of a cut recording is deleted after 7 days', async () => {
+  const t = await start();
+  for (const [id, days] of [['old', 8], ['new', 6]]) {
+    await t.store.putJson(`meetings/u/${id}/meeting.json`, { id, status: 'ready', cut: true, finishedAt: new Date(Date.now() - days * 86_400_000).toISOString() });
+    await t.store.put(`audio/u/${id}/mic-0/000000.webm`, sound);
+  }
+  await t.app.tick();
+  assert.deepEqual(await t.store.keys('audio/'), ['audio/u/new/mic-0/000000.webm']);
 });

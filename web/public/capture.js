@@ -37,26 +37,31 @@ async function put({ url, data, owner }) {
   } catch { return 'later'; }
 }
 
-/** Send the sound that an earlier page could not send. Gives the number of pieces that the server has now. */
+/** Send the sound that an earlier page could not send, and write the notes with it. Gives the number of pieces that the
+ * server has now, and that it refused. `waits`: try again later. */
 export async function sendLeft() {
   const [keys, all] = await Promise.all([onDisk('readonly', s => s.getAllKeys()), onDisk('readonly', s => s.getAll())]);
   await signedIn;
-  let saved = 0;
+  let saved = 0, lost = 0, waits = false;
   for (const [i, p] of all.entries()) if (p.owner !== me.email && Date.now() - p.made > KEEP_MS) await onDisk('readwrite', s => s.delete(keys[i]));
   for (const id of new Set(all.filter(p => p.owner === me.email).map(p => p.id))) {
     // The tab that records holds this lock. Its pieces are not left behind.
     await navigator.locks.request(`recording ${id}`, { ifAvailable: true }, async free => {
       if (!free) return;
+      const before = saved;
       for (const [i, piece] of all.entries()) {
         if (piece.id !== id) continue;
         const how = await put(piece);
-        if (how !== 'saved' && how !== 'gone') return;
+        if (how !== 'saved' && how !== 'gone') { waits = true; return; }
         saved += how === 'saved';
+        lost += how === 'gone';
         await onDisk('readwrite', s => s.delete(keys[i]));
       }
+      // Nobody records this any more. When this fails, the server does it by itself after some minutes.
+      if (saved > before) for (const what of ['left', 'finish']) await fetch(`/api/meetings/${id}/${what}`, { method: 'POST', body: '{}', headers: headersFor(me.email), redirect: 'manual' }).catch(() => {});
     });
   }
-  return saved;
+  return { saved, lost, waits };
 }
 
 export async function openMeeting() {
@@ -100,13 +105,20 @@ export class Recording extends EventTarget {
     });
   }
   useMic(stream) {
+    this.drop('mic');
     this.track('mic', stream);
     stream.getAudioTracks()[0].enabled = !this.muted;
     // A headset that goes away ends the track. Go on with the microphone that is left.
     stream.getAudioTracks()[0].addEventListener('ended', async () => {
       if (this.stopped || this.streams.mic !== stream) return;
       this.drop('mic');
-      try { this.useMic(await openMic()); } catch { this.emit('mic-lost'); }
+      this.emit('mic-gone');
+      try {
+        const next = await openMic();
+        if (this.stopped || this.streams.mic) return next.getTracks().forEach(t => t.stop());
+        this.useMic(next);
+        this.emit('mic-back');
+      } catch { this.emit('mic-lost'); }
     });
   }
   drop(name) {
@@ -143,7 +155,7 @@ export class Recording extends EventTarget {
     this.streams.mic?.getAudioTracks().forEach(t => { t.enabled = !muted; });
   }
   setPaused(paused) {
-    if (paused === this.paused || this.stopped) return;
+    if (paused === this.paused || this.stopped || (!paused && this.silent)) return;
     if (paused) this.before = this.seconds;
     this.since = performance.now();
     this.paused = paused;

@@ -88,6 +88,8 @@ subnets = ",".join(s["SubnetId"] for s in aws("ec2", "describe-subnets", "--filt
 
 code = base64.b64encode(gzip.compress(pathlib.Path(__file__).with_name("worker.py").read_bytes())).decode()
 start = f"""#!/bin/bash
+# The early service of the image and cloud-init both run this script. Only the first one goes on.
+exec 9> /run/meeting-notes.lock && flock -n 9 || exit 0
 mkdir -p /dev/shm/w && cd /dev/shm/w
 echo {code} | base64 -d | gunzip > worker.py
 export BUCKET={args.bucket} AWS_DEFAULT_REGION={args.region} AWS_REGION={args.region}
