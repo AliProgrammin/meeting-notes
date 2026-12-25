@@ -5,17 +5,28 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { createStore } from './store.mjs';
-import { writeNotes } from './notes.mjs';
+import { answer, isLanguage, writeNotes } from './notes.mjs';
+import { plain } from './public/words.js';
 
 const PUBLIC = join(fileURLToPath(new URL('.', import.meta.url)), 'public');
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' };
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
+};
 const HEADERS = {
   'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
 };
 const MAX_PIECE = 4 * 1024 * 1024;
 const MAX_SECONDS = 4 * 3600;
+const MAX_PAD = 50_000;
+const WARM_EVERY = 45_000;
+const STALLED = 120_000; // the speech server gives a silent recording back after 150 seconds
+const LEFT = 3 * 60_000; // the tab of the recording was closed
+const ABANDONED = 5 * 3600_000; // no sign of the tab: it can still come back with sound, for example after a long loss of the network
+const LIVE = 15_000;
 const PART = /^(mic|tab)-\d{1,9}$/;
 const ID = /^[0-9a-f-]{36}$/;
 
@@ -31,15 +42,35 @@ async function body(req, limit) {
   }
   return Buffer.concat(chunks);
 }
-async function json(req) {
-  try { return JSON.parse((await body(req, 20_000)).toString() || '{}'); } catch (e) { throw e.status ? e : new HttpError(400, 'Not valid JSON.'); }
+async function json(req, limit = 20_000) {
+  let o;
+  try { o = JSON.parse((await body(req, limit)).toString() || '{}'); } catch (e) { throw e.status ? e : new HttpError(400, 'Not valid JSON.'); }
+  if (!o || typeof o !== 'object') throw new HttpError(400, 'Not valid JSON.');
+  return o;
 }
 const month = () => new Date().toISOString().slice(0, 7);
+const cleanTitle = v => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
 
-export function createApp({ store, notes = writeNotes, maxHours = Number(process.env.MAX_HOURS_PER_MONTH ?? 240), devUser = process.env.DEV_USER, log = console }) {
+export function createApp({ store, notes = writeNotes, ask = answer, maxHours = Number(process.env.MAX_HOURS_PER_MONTH ?? 240), devUser = process.env.DEV_USER, log = console }) {
   const base = (user, id) => `meetings/${user}/${id}`;
   // Its own folder, so that a rule of the bucket can delete old sound.
   const sound = (user, id) => `audio/${user}/${id}`;
+  const heard = new Map(); // meeting id -> the last time that its page called
+  const sounded = new Map(); // meeting id -> the last piece of sound
+  const born = Date.now();
+  const isLive = m => m.status === 'recording' && Date.now() - (heard.get(m.id) ?? 0) < LIVE;
+  const withLive = m => (isLive(m) ? { ...m, live: true } : m);
+  const notLive = m => { if (isLive(m)) throw new HttpError(409, 'This meeting is being recorded in another tab. End it there.'); };
+  let warmed = 0;
+
+  // Two requests that change the same meeting wait for each other. The website runs as one copy.
+  const lines = new Map();
+  async function alone(id, run) {
+    const before = lines.get(id);
+    const mine = (async () => { await before?.catch(() => {}); return run(); })();
+    lines.set(id, mine);
+    try { return await mine; } finally { if (lines.get(id) === mine) lines.delete(id); }
+  }
 
   async function meeting(user, id) {
     if (!ID.test(id)) throw new HttpError(404, 'Meeting not found.');
@@ -48,30 +79,75 @@ export function createApp({ store, notes = writeNotes, maxHours = Number(process
     return m;
   }
   const save = (user, m) => store.putJson(`${base(user, m.id)}/meeting.json`, m);
+  const change = (user, id, run) => alone(id, async () => { const m = await meeting(user, id); await run(m); await save(user, m); return m; });
   const usedSeconds = async () => (await store.keys(`usage/${month()}/`)).reduce((n, k) => n + Number(k.split('-').at(-1)), 0);
+  const job = (user, id, finished) => store.putJson(`jobs/${user}/${id}.json`, { finished });
 
-  async function finish(user, m, seconds) {
-    if (m.status !== 'recording') return m;
-    const pieces = await store.keys(`${sound(user, m.id)}/`);
-    if (!pieces.length) throw new HttpError(409, 'This recording has no sound.');
-    seconds = Math.max(1, Math.min(MAX_SECONDS, Math.round(Number(seconds) || pieces.length * 5)));
-    if (await usedSeconds() + seconds > maxHours * 3600) throw new HttpError(429, `The team used its ${maxHours} hours for this month. The recording is saved. Ask the owner to raise the limit.`);
-    Object.assign(m, { status: 'transcribing', duration: seconds, finishedAt: new Date().toISOString() });
-    await store.putJson(`usage/${month()}/${m.id}-${seconds}`, {});
-    await store.putJson(`pending/${user}/${m.id}`, { at: Date.now() });
+  /** Somebody will record soon: start the speech server, because it needs about half a minute. */
+  async function warm() {
+    if (Date.now() - warmed > WARM_EVERY) {
+      warmed = Date.now();
+      await store.putJson('warm/now', {});
+    }
+    return speechReady();
+  }
+  async function speechReady() {
+    const r = await store.getJson('warm/ready');
+    return { ready: !!r && Date.now() / 1000 - r.at < 20 };
+  }
+
+  async function create(user, { title, language, kind }) {
+    if (await usedSeconds() >= maxHours * 3600) throw new HttpError(429, `The team used its ${maxHours} hours for this month. Ask the owner to raise the limit.`);
+    const name = cleanTitle(title);
+    const m = {
+      id: randomUUID(), title: name || 'New meeting', named: !!name, createdAt: new Date().toISOString(), status: 'recording',
+      ...(kind === 'room' ? { kind, names: { You: 'Speakers' } } : { kind: 'online' }), language: isLanguage(language) ? language : 'auto',
+    };
     await save(user, m);
-    // This write starts the speech server.
-    await store.putJson(`jobs/${user}/${m.id}.json`, { duration: seconds });
+    await store.putJson(`pending/${user}/${m.id}`, { at: Date.now() });
+    // This write starts the speech server. It writes the text while people talk.
+    await job(user, m.id, false);
+    heard.set(m.id, Date.now());
     return m;
   }
 
-  async function makeNotes(user, m, transcript) {
-    const text = transcript.segments.map(s => `${s.who}: ${s.text}`).join('\n');
-    if (!text) return { empty: true };
-    return notes(text);
+  async function piece(req, user, id, part, n) {
+    const m = await meeting(user, id);
+    if (m.status !== 'recording') throw new HttpError(409, 'This recording is finished.');
+    const data = await body(req, MAX_PIECE);
+    if (data.length) await store.put(`${sound(user, id)}/${part}/${n.padStart(6, '0')}.webm`, data);
+    // After a long pause or a lost network, the speech server took another job. Call it again.
+    if (Date.now() - (sounded.get(id) ?? 0) > STALLED) await job(user, id, false);
+    sounded.set(id, Date.now());
+    heard.set(id, Date.now());
+    return { saved: data.length };
   }
 
-  /** Move each waiting meeting one step on: transcript there -> write the notes. Runs each 10 seconds. */
+  const finish = (user, id, { seconds, pad, here } = {}) => alone(id, async () => {
+    const m = await meeting(user, id);
+    if (typeof pad === 'string') await store.putJson(`${base(user, id)}/pad.json`, { text: pad.slice(0, MAX_PAD) });
+    if (m.status !== 'recording') return m;
+    if (!here) notLive(m);
+    const pieces = await store.keys(`${sound(user, id)}/`);
+    if (!pieces.length) throw new HttpError(409, 'This recording has no sound.');
+    const perPart = Object.values(Object.groupBy(pieces, k => k.split('/').at(-2))).map(k => k.length);
+    seconds = Math.max(1, Math.min(MAX_SECONDS, Math.round(Number(seconds) || Math.max(...perPart) * 3)));
+    Object.assign(m, { status: 'transcribing', duration: seconds, finishedAt: new Date().toISOString() });
+    await Promise.all([store.putJson(`usage/${month()}/${id}-${seconds}`, {}), store.putJson(`pending/${user}/${id}`, { at: Date.now() }), save(user, m), job(user, id, true)]);
+    return m;
+  });
+
+  async function forModel(user, m) {
+    const [transcript, pad] = await Promise.all(['transcript', 'pad'].map(f => store.getJson(`${base(user, m.id)}/${f}.json`)));
+    const lines = transcript?.segments ?? [];
+    return { transcript: lines.map(s => `${m.names?.[s.who] ?? s.who}: ${s.text}`).join('\n'), pad: pad?.text?.trim() ?? '', language: m.language };
+  }
+  async function makeNotes(user, m) {
+    const input = await forModel(user, m);
+    return input.transcript || input.pad ? notes(input) : { empty: true };
+  }
+
+  /** Move each waiting meeting one step on. The page of a meeting does the same when it asks for the state. */
   let busy = false;
   async function tick() {
     if (busy) return;
@@ -79,101 +155,205 @@ export function createApp({ store, notes = writeNotes, maxHours = Number(process
     try {
       for (const key of await store.keys('pending/')) {
         const [, user, id] = key.split('/');
-        try { await step(key, user, id); } catch (e) { log.error('step failed', id, e.message); }
+        try { await step(user, id); } catch (e) { log.error('step failed', id, e.message); }
       }
     } catch (e) { log.error('tick failed', e.message); } finally { busy = false; }
   }
-  async function step(key, user, id) {
+
+  const working = new Map();
+  /** At most one step for a meeting at a time: the page and the clock can both ask for it. */
+  function step(user, id) {
+    if (!working.has(id)) working.set(id, move(user, id).finally(() => working.delete(id)));
+    return working.get(id);
+  }
+  async function move(user, id) {
+    const key = `pending/${user}/${id}`;
     const m = await store.getJson(`${base(user, id)}/meeting.json`);
     if (!m) return store.remove([key]);
-    const transcript = await store.getJson(`${base(user, id)}/transcript.json`);
-    const pending = await store.getJson(key);
+    if (m.status === 'recording') {
+      // The tab was closed, or the computer sleeps. After some time nobody comes back: write the notes of the sound that is there.
+      const last = heard.get(id) ?? born, { left = 0 } = await store.getJson(key) ?? {};
+      if (Date.now() - last < (left >= last ? LEFT : ABANDONED)) return;
+      if ((await store.keys(`${sound(user, id)}/`)).length) await finish(user, id);
+      else await removeMeeting(user, id);
+      return;
+    }
+    const [transcript, pending] = await Promise.all([store.getJson(`${base(user, id)}/transcript.json`), store.getJson(key)]);
+    if (!pending) return;
     if (!transcript) {
-      // The start signal can get lost, for example when no server was free. Send it again each 10 minutes.
-      if (pending && Date.now() - pending.at > 600_000) {
+      // The start signal can get lost, for example when no server was free. Send it again each 5 minutes.
+      if (Date.now() - pending.at > 300_000) {
         await store.putJson(key, { ...pending, at: Date.now() });
-        await store.putJson(`jobs/${user}/${id}.json`, { duration: m.duration });
+        await job(user, id, true);
       }
       return;
     }
-    if (transcript.error) Object.assign(m, { status: 'failed', error: transcript.error });
-    else {
-      try {
-        const n = await makeNotes(user, m, transcript);
-        await store.putJson(`${base(user, id)}/notes.json`, n);
-        Object.assign(m, { status: 'ready', duration: transcript.duration || m.duration });
-        if (!m.named && n.title) m.title = n.title;
-      } catch (e) {
-        const tries = (pending?.tries ?? 0) + 1;
+    let made = null, failed = false;
+    if (!transcript.error) {
+      try { made = await makeNotes(user, m); } catch (e) {
+        const tries = (pending.tries ?? 0) + 1;
         log.error('notes failed', id, tries, e.message);
         if (tries < 3) return store.putJson(key, { ...pending, tries });
-        Object.assign(m, { status: 'ready', notesError: true });
+        failed = true;
       }
     }
-    // The person can delete the meeting while the notes are being written.
-    if (await store.getJson(`${base(user, id)}/meeting.json`)) await save(user, m);
+    // The person can rename or delete the meeting while the notes are being written.
+    await change(user, id, async now => {
+      if (transcript.error) return Object.assign(now, { status: 'failed', error: transcript.error });
+      if (made) await store.putJson(`${base(user, id)}/notes.json`, made);
+      Object.assign(now, { status: 'ready', duration: transcript.duration || now.duration, ...(failed && { notesError: true }) });
+      if (!now.named && made?.title) now.title = made.title;
+    }).catch(e => { if (e.status !== 404) throw e; });
     await store.remove([key]);
+    heard.delete(id);
+    sounded.delete(id);
   }
 
   async function removeMeeting(user, id) {
-    await store.remove([`${base(user, id)}/meeting.json`, `pending/${user}/${id}`, `jobs/${user}/${id}.json`, `claims/${user}/${id}.json`]);
+    heard.delete(id);
+    sounded.delete(id);
+    await store.remove([`${base(user, id)}/meeting.json`, `pending/${user}/${id}`, `jobs/${user}/${id}.json`]);
     for (const folder of [base(user, id), sound(user, id)]) await store.remove(await store.keys(`${folder}/`));
   }
 
-  async function api(req, path, user) {
-    const [, , root, id, action, part, piece] = path.split('/');
+  /** What the speech server wrote until now, from line `from` on. The last line can still grow, so it comes again. */
+  async function live(user, id, from) {
+    heard.set(id, Date.now());
+    const [text, speech] = await Promise.all([store.getJson(`${base(user, id)}/live.json`), speechReady()]);
+    const all = text?.segments ?? [];
+    const start = Math.max(0, Math.min(from - 1, all.length));
+    return { ready: speech.ready || all.length > 0, from: start, lines: all.slice(start), draft: text?.draft ?? [], upto: Math.max(0, ...Object.entries(text?.upto ?? {}).map(([part, s]) => Number(part.split('-')[1]) / 1000 + s)) };
+  }
+
+  async function allMeetings(user) {
+    const keys = (await store.keys(`meetings/${user}/`)).filter(k => k.endsWith('/meeting.json'));
+    const all = await Promise.all(keys.map(k => store.getJson(k)));
+    return all.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Each meeting that has all the words, with the place where they are. */
+  async function search(user, query) {
+    const wanted = plain(query).split(/\s+/).filter(Boolean).slice(0, 8);
+    if (!wanted.length) return { found: [] };
+    const found = await Promise.all((await allMeetings(user)).map(async m => {
+      const [n, t, p] = await Promise.all(['notes', 'transcript', 'pad'].map(f => store.getJson(`${base(user, m.id)}/${f}.json`)));
+      const parts = [m.title, ...(n?.summary ?? []), ...(n?.decisions ?? []), ...(n?.tasks ?? []).map(x => [x.task, x.owner, x.due].filter(Boolean).join(', ')), ...(n?.questions ?? []), p?.text ?? '', ...(t?.segments ?? []).map(s => s.text)];
+      const whole = plain(parts.join('\n'));
+      if (!wanted.every(w => whole.includes(w))) return null;
+      const place = parts.slice(1).find(x => wanted.some(w => plain(x).includes(w))) ?? '';
+      const at = Math.max(0, ...wanted.map(w => plain(place).indexOf(w)));
+      return { id: m.id, text: (at > 50 ? '...' : '') + place.slice(at > 50 ? at - 40 : 0, at + 110) };
+    }));
+    return { found: found.filter(Boolean) };
+  }
+
+  async function answerQuestion(req, user, m, res) {
+    const { questions } = await json(req, 250_000);
+    const asked = (Array.isArray(questions) ? questions : []).slice(-9)
+      .map(q => ({ role: q?.role === 'assistant' ? 'assistant' : 'user', content: String(q?.content ?? '').slice(0, 6000) })).filter(q => q.content.trim());
+    if (asked.at(-1)?.role !== 'user') throw new HttpError(400, 'Write a question.');
+    if (m.status !== 'ready') throw new HttpError(409, 'The transcript is not ready.');
+    const pieces = ask(await forModel(user, m), asked)[Symbol.asyncIterator]();
+    let next;
+    try { next = await pieces.next(); } catch (e) { log.error('question failed', m.id, e.message); throw new HttpError(502, 'The answer did not come. Try again.'); }
+    res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/plain; charset=utf-8', 'X-Accel-Buffering': 'no' });
+    try {
+      for (; !next.done; next = await pieces.next()) res.write(next.value);
+      res.end();
+    } catch (e) { log.error('question failed', m.id, e.message); res.destroy(); }
+  }
+
+  async function api(req, res, url, user) {
+    const [, , root, id, action, part, n] = url.pathname.split('/');
     const is = (method, ok = true) => req.method === method && ok;
     if (root === 'me' && is('GET')) return { email: req.email, usedHours: Math.round(await usedSeconds() / 360) / 10, maxHours };
+    if (root === 'warm' && is('POST')) return warm();
+    if (root === 'warm' && is('GET')) return speechReady();
+    if (root === 'search' && is('GET')) return search(user, String(url.searchParams.get('q') ?? '').slice(0, 200));
     if (root !== 'meetings') throw new HttpError(404, 'Not found.');
     if (!id) {
-      if (is('GET')) {
-        const keys = (await store.keys(`meetings/${user}/`)).filter(k => k.endsWith('/meeting.json'));
-        const all = await Promise.all(keys.map(k => store.getJson(k)));
-        return { meetings: all.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) };
-      }
-      if (is('POST')) {
-        const { title } = await json(req);
-        const m = { id: randomUUID(), title: String(title || '').trim().slice(0, 120) || 'New meeting', named: !!String(title || '').trim(), createdAt: new Date().toISOString(), status: 'recording' };
-        await save(user, m);
-        return m;
-      }
+      if (is('GET')) return { meetings: (await allMeetings(user)).map(withLive) };
+      if (is('POST')) return create(user, await json(req));
       throw new HttpError(405, 'Not allowed.');
     }
+    if (action === 'audio' && is('PUT', PART.test(part) && /^\d{1,6}$/.test(n))) return piece(req, user, id, part, n);
     const m = await meeting(user, id);
+    const file = f => `${base(user, id)}/${f}.json`;
     if (!action) {
       if (is('GET')) {
-        const [transcript, n] = await Promise.all(['transcript', 'notes'].map(f => store.getJson(`${base(user, id)}/${f}.json`)));
-        return { ...m, transcript: transcript?.segments ?? null, notes: n };
+        if (m.status === 'transcribing') step(user, id).catch(e => log.error('step failed', id, e.message));
+        const [transcript, made, pad, ticks] = await Promise.all(['transcript', 'notes', 'pad', 'ticks'].map(f => store.getJson(file(f))));
+        return { ...withLive(m), transcript: transcript?.segments ?? null, notes: made, pad: pad?.text ?? '', ticks: ticks?.done ?? [] };
       }
       if (is('PATCH')) {
-        const title = String((await json(req)).title ?? '').trim().slice(0, 120);
-        if (!title) throw new HttpError(400, 'Give a title.');
-        await save(user, Object.assign(m, { title, named: true }));
-        return m;
+        const wish = await json(req);
+        return change(user, id, now => {
+          if (wish.title !== undefined) {
+            const title = cleanTitle(wish.title);
+            if (!title) throw new HttpError(400, 'Give a title.');
+            Object.assign(now, { title, named: true });
+          }
+          if (wish.others !== undefined) {
+            const name = cleanTitle(wish.others).slice(0, 40);
+            now.names = { ...now.names, Others: name || undefined };
+          }
+        });
       }
-      if (is('DELETE')) { await removeMeeting(user, id); return { deleted: true }; }
+      if (is('DELETE')) { notLive(m); await alone(id, () => removeMeeting(user, id)); return { deleted: true }; }
     }
-    if (action === 'audio' && is('PUT', PART.test(part) && /^\d{1,6}$/.test(piece))) {
-      if (m.status !== 'recording') throw new HttpError(409, 'This recording is finished.');
-      const data = await body(req, MAX_PIECE);
-      if (data.length) await store.put(`${sound(user, id)}/${part}/${piece.padStart(6, '0')}.webm`, data);
-      return { saved: data.length };
+    if (action === 'live' && is('GET')) return live(user, id, Number(url.searchParams.get('from')) || 0);
+    if (action === 'finish' && is('POST')) return finish(user, id, await json(req, MAX_PAD * 4));
+    if (action === 'left' && is('POST')) {
+      if (m.status === 'recording') await store.putJson(`pending/${user}/${id}`, { at: Date.now(), left: Date.now() });
+      return { saved: true };
     }
-    if (action === 'finish' && is('POST')) return finish(user, m, (await json(req)).seconds);
+    if (action === 'pad' && is('PUT')) {
+      await store.putJson(file('pad'), { text: String((await json(req, MAX_PAD * 4)).text ?? '').slice(0, MAX_PAD) });
+      return { saved: true };
+    }
+    if (action === 'ticks' && is('PUT')) {
+      const { done } = await json(req);
+      await store.putJson(file('ticks'), { done: (Array.isArray(done) ? done : []).filter(Number.isInteger).slice(0, 50) });
+      return { saved: true };
+    }
     if (action === 'notes' && is('POST')) {
       if (m.status !== 'ready') throw new HttpError(409, 'The transcript is not ready.');
-      const n = await makeNotes(user, m, await store.getJson(`${base(user, id)}/transcript.json`));
-      await store.putJson(`${base(user, id)}/notes.json`, n);
-      delete m.notesError;
-      await save(user, m);
-      return n;
+      const { language, undo } = await json(req);
+      if (undo) {
+        const old = await store.getJson(file('before'));
+        if (!old) throw new HttpError(409, 'There are no older notes.');
+        const now = await change(user, id, async x => {
+          await Promise.all([store.putJson(file('notes'), old.notes), store.putJson(file('ticks'), { done: old.ticks }), store.remove([file('before')])]);
+          Object.assign(x, { language: old.language, ...(!x.named && { title: old.title }) });
+        });
+        return { ...now, notes: old.notes, ticks: old.ticks };
+      }
+      if (isLanguage(language)) m.language = language;
+      let made;
+      try { made = await makeNotes(user, m); } catch (e) { log.error('notes failed', id, e.message); throw new HttpError(502, 'The notes could not be written now. Try again in a minute.'); }
+      const now = await change(user, id, async x => {
+        const [old, ticks] = await Promise.all([store.getJson(file('notes')), store.getJson(file('ticks'))]);
+        if (old) await store.putJson(file('before'), { notes: old, ticks: ticks?.done ?? [], title: x.title, language: x.language });
+        await store.putJson(file('notes'), made);
+        await store.remove([file('ticks')]); // the tasks are new
+        x.language = m.language;
+        delete x.notesError;
+        if (!x.named && made.title) x.title = made.title;
+      });
+      return { ...now, notes: made, ticks: [] };
     }
+    if (action === 'ask' && is('POST')) return answerQuestion(req, user, m, res);
     throw new HttpError(404, 'Not found.');
   }
 
   async function handle(req, res) {
-    const send = (status, type, data, extra = {}) => { res.writeHead(status, { ...HEADERS, 'Content-Type': type, ...extra }); res.end(data); };
-    const path = new URL(req.url, 'http://x').pathname;
+    const send = (status, type, data, extra = {}) => {
+      const small = data.length > 1400 && /text|json|svg/.test(type) && /\bgzip\b/.test(req.headers['accept-encoding'] ?? '');
+      res.writeHead(status, { ...HEADERS, 'Content-Type': type, ...(small && { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }), ...extra });
+      res.end(small ? gzipSync(data) : data);
+    };
+    const url = new URL(req.url, 'http://x');
+    const path = url.pathname;
     try {
       if (path === '/healthz') return send(200, 'text/plain', 'ok');
       if (path.startsWith('/api/')) {
@@ -183,23 +363,29 @@ export function createApp({ store, notes = writeNotes, maxHours = Number(process
         if (req.method !== 'GET' && req.headers['x-app'] !== 'meeting-notes') throw new HttpError(403, 'Not allowed.');
         req.email = email;
         const user = createHash('sha256').update(email).digest('hex').slice(0, 32);
-        return send(200, 'application/json', JSON.stringify(await api(req, path, user)));
+        const out = await api(req, res, url, user);
+        return res.headersSent ? undefined : send(200, 'application/json', JSON.stringify(out));
       }
       const file = normalize(path === '/' ? '/index.html' : path);
       const type = TYPES[extname(file)];
       if (!type || file.includes('..')) throw new HttpError(404, 'Not found.');
       const data = await readFile(join(PUBLIC, file)).catch(() => { throw new HttpError(404, 'Not found.'); });
-      return send(200, type, data);
+      if (type === 'font/woff2') return send(200, type, data, { 'Cache-Control': 'private, max-age=31536000, immutable' });
+      const tag = `"${createHash('sha256').update(data).digest('hex').slice(0, 20)}"`;
+      const fresh = { 'Cache-Control': 'private, no-cache', ETag: tag };
+      if (req.headers['if-none-match'] === tag) { res.writeHead(304, { ...HEADERS, ...fresh }); return res.end(); }
+      return send(200, type, data, fresh);
     } catch (e) {
       if (!e.status) log.error(req.method, path, e);
+      if (res.headersSent) return res.destroy();
       return send(e.status ?? 500, 'application/json', JSON.stringify({ error: e.status ? e.message : 'Something went wrong. Try again.' }));
     }
   }
-  return { handle, tick };
+  return { handle, tick, heard };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const app = createApp({ store: createStore() });
   createServer(app.handle).listen(process.env.PORT ?? 8080, () => console.log('ready'));
-  setInterval(app.tick, 10_000);
+  setInterval(app.tick, 15_000);
 }

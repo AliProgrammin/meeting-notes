@@ -1,229 +1,511 @@
-import { canRecord, canRecordMeeting, NoSound, openMeeting, openMic, Recording } from './capture.js';
+// The list of meetings, the start page and the page of one meeting. The recording itself is in room.js.
+import { $, action, announce, api, askText, clock, dayName, dirOf, el, failed, hour, icon, inOrder, isArabic, length, menu, onPhone, stream, toast } from './ui.js';
+import { canRecord, canRecordMeeting, sendLeft } from './capture.js';
+import { line, now, onChange, room, start, Wave } from './room.js';
+import { onPad, sendPads, typed, unsavedPad } from './pads.js';
+import { pieces, plain } from './words.js';
 
-const $ = id => document.getElementById(id);
 const page = $('page');
 const DOWNLOAD = 'https://github.com/AliProgrammin/meeting-notes#install';
-let recording = null;
-let refresh = null;
+let meetings = null; // the list, newest first
+let person = null;
+let speech = false; // the speech server is ready
+let leave = () => {}; // stops the timers of the page that is open
+const hiddenNow = new Set(); // deleted on the screen, and on the server when the message with Undo is gone
 
-/** Make an element. Text always goes in as text, never as HTML. */
-function el(tag, props = {}, ...children) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else if (k in e) e[k] = v;
-    else e.setAttribute(k, v);
+const visible = () => (meetings ?? []).filter(m => !hiddenNow.has(m.id) && m.id !== now?.meeting.id);
+
+// ---------------------------------------------------------------- the list
+
+let found = null; // the result of a search: Map of id -> text
+function drawList() {
+  const list = $('list'), focused = list.contains(document.activeElement) && document.activeElement.getAttribute('href');
+  if (!meetings) return list.replaceChildren(...[1, 2, 3, 4].map(() => el('div', { class: 'row-ghost' }, el('i'), el('i'))));
+  const rows = visible().filter(m => !found || found.has(m.id));
+  const open = location.hash.slice(2).split('/')[0];
+  const out = [];
+  let day = null;
+  for (const m of rows) {
+    const d = dayName(m.createdAt);
+    if (d !== day) out.push(el('h2', {}, day = d));
+    out.push(el('a', { class: 'item', href: `#/${m.id}`, 'aria-current': m.id === open ? 'page' : null },
+      el('span', { class: 'name', dir: dirOf(m.title), lang: isArabic(m.title) ? 'ar' : null }, m.title),
+      el('span', { class: 'about' }, m.status === 'transcribing' ? [el('span', { class: 'spinner' }), 'Writing the notes']
+        : m.status === 'recording' ? (m.live ? [el('i', { class: 'dot' }), 'Recording in another tab'] : el('span', { class: 'open' }, 'Not finished')) : m.status === 'failed' ? el('span', { class: 'open' }, 'No text')
+          : `${hour(m.createdAt)}, ${length(m.duration)}`),
+      found?.get(m.id) && el('span', { class: 'match', dir: dirOf(found.get(m.id)) }, mark(found.get(m.id), $('search').value))));
   }
-  e.append(...children.filter(c => c !== null && c !== undefined && c !== false));
-  return e;
+  if (!rows.length) out.push(el('p', { class: 'empty', role: 'status' }, found ? 'No meeting has these words.' : 'Your meetings come here. Only you can see them.'));
+  list.replaceChildren(...out);
+  if (focused) list.querySelector(`a[href="${focused}"]`)?.focus({ preventScroll: true });
+}
+/** The text with the searched words marked. */
+const mark = (text, query) => pieces(text, query.trim().split(/\s+/).filter(w => w.length > 1)).map(([t, hit]) => (hit ? el('mark', {}, t) : t));
+
+async function load() {
+  const waited = new Set((meetings ?? []).filter(m => m.status === 'transcribing').map(m => m.id));
+  meetings = (await api('GET', '/meetings')).meetings;
+  drawList();
+  for (const m of meetings) if (waited.has(m.id) && m.status === 'ready' && !location.hash.startsWith(`#/${m.id}`)) toast(`The notes are ready: ${short(m.title)}`, { action: 'Open', run: () => { location.hash = `#/${m.id}`; }, ms: 9000 });
+}
+const short = t => (t.length > 40 ? `${t.slice(0, 40)}...` : t);
+setInterval(() => { if (!document.hidden && visible().some(m => m.status === 'transcribing' && !location.hash.startsWith(`#/${m.id}`))) load().catch(() => {}); }, 4000);
+
+let searching = null;
+async function searchNow() {
+  clearTimeout(searching);
+  const q = $('search').value.trim();
+  if (!q) { found = null; return drawList(); }
+  const r = await api('GET', `/search?q=${encodeURIComponent(q)}`);
+  if ($('search').value.trim() !== q) return;
+  found = new Map(r.found.map(f => [f.id, f.text]));
+  drawList();
+}
+function search() {
+  clearTimeout(searching);
+  if (!$('search').value.trim()) return searchNow();
+  searching = setTimeout(() => searchNow().catch(failed), 220);
 }
 
-async function api(method, path, body) {
-  let r;
-  for (let tries = 0; ; tries++) {
-    try {
-      r = await fetch(`/api${path}`, { method, headers: { 'X-App': 'meeting-notes', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual' });
-    } catch { throw new Error('No connection. Check your internet and try again.'); }
-    // The host can stop the website after some time with no visit. The first request starts it and gets a 503.
-    if (r.status !== 503 || tries === 30) break;
-    if (!tries) message('The website is starting. One moment...', 'info');
-    await new Promise(done => setTimeout(done, 3000));
-  }
-  document.querySelector('.message.info')?.remove();
-  if (r.type === 'opaqueredirect' || r.status === 401) throw new Error('Your sign-in ended. Open this page again in a new tab and sign in.');
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error ?? 'Something went wrong. Try again.');
-  return data;
-}
-
-const time = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
-const day = t => new Date(t).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-const STATUS = { recording: 'Not finished', transcribing: 'Writing the notes', ready: 'Ready', failed: 'Failed' };
-
-function message(text, kind = 'error') {
-  document.querySelector('.message')?.remove();
-  if (text) page.prepend(el('p', { className: `message ${kind}`, role: 'alert' }, text));
-}
-/** Run the action of a button once at a time and show its error. */
-const action = run => async e => {
-  const b = e.currentTarget;
-  b.disabled = true;
-  message('');
-  try { await run(e); } catch (x) { message(x.message); } finally { b.disabled = false; }
-};
-
-// ---------------------------------------------------------------- record
-
-async function start(kind) {
-  if (recording) throw new Error('A recording is running already.');
-  let meeting = null, mic = null;
-  if (kind === 'meeting') {
-    try { meeting = await openMeeting(); } catch (e) {
-      if (e instanceof NoSound) throw new Error('You shared no sound. Click Record a meeting again, pick the meeting tab and leave "Also share tab audio" on.');
-      if (e.name === 'NotAllowedError') throw new Error('Nothing was shared. Click Record a meeting again and pick the tab of the meeting. If you did pick it, allow screen recording for the browser in the settings of your computer.');
-      throw e;
-    }
-  }
-  try { mic = await openMic(); } catch {
-    if (!meeting) throw new Error('The browser cannot use the microphone. Allow it with the icon beside the address, then try again.');
-  }
-  let m;
-  try { m = await api('POST', '/meetings', { title: $('title')?.value }); } catch (e) {
-    for (const s of [meeting, mic]) s?.getTracks().forEach(t => t.stop());
-    throw e;
-  }
-  recording = new Recording(m.id, { meeting, mic });
-  const r = recording;
-  r.addEventListener('meeting-ended', stop);
-  r.addEventListener('limit', stop);
-  r.addEventListener('offline', () => { r.hint = 'No connection. The recording goes on and is sent later. Keep this tab open.'; });
-  r.addEventListener('online', () => { r.hint = ''; });
-  r.addEventListener('mic-lost', () => { r.micLost = true; });
-  navigator.wakeLock?.request('screen').catch(() => {});
-  let quiet = 0;
-  $('bar').hidden = false;
-  $('stop').disabled = false;
-  document.title = 'Recording - Meeting Notes';
-  r.timer = setInterval(() => {
-    $('clock').textContent = time(r.seconds);
-    for (const t of ['tab', 'mic']) {
-      const level = r.level(t);
-      $(`meter-${t}`).hidden = level === null;
-      $(`meter-${t}`).querySelector('b').style.width = `${Math.round((level ?? 0) * 100)}%`;
-      if (t === 'tab') quiet = level === null || level > 0.005 ? 0 : quiet + 0.2;
-    }
-    $('hint').textContent = r.hint || (r.micLost || !r.mic ? 'Your microphone is off. Only the others are recorded.' : '')
-      || (quiet > 30 ? 'No sound from the meeting for a while. Is it the correct tab?' : '');
-  }, 200);
-  location.hash = '#/';
-  await home();
-}
-
-async function stop() {
-  const r = recording;
-  if (!r || r.stopped) return;
-  $('stop').disabled = true;
-  $('hint').textContent = 'Saving the last seconds...';
-  clearInterval(r.timer);
-  const seconds = await r.stop();
-  try { await api('POST', `/meetings/${r.id}/finish`, { seconds }); } catch (e) { $('hint').textContent = ''; setTimeout(() => message(e.message)); }
-  recording = null;
-  $('bar').hidden = true;
+function drawNow() {
+  const a = $('now');
+  a.hidden = !now;
+  $('new').hidden = !!now;
+  document.body.classList.toggle('recording', !!now);
+  if (now) a.replaceChildren(el('i', { class: 'dot' }), el('span', { id: 'now-name', class: 'name', dir: 'auto' }, now.meeting.named ? now.meeting.title : 'Recording'), el('span', { id: 'now-clock' }, clock(now.r.seconds)));
   document.title = 'Meeting Notes';
-  if (location.hash === `#/${r.id}`) await route(); else location.hash = `#/${r.id}`;
 }
-$('stop').addEventListener('click', stop);
-window.addEventListener('beforeunload', e => { if (recording) e.preventDefault(); });
 
-// ---------------------------------------------------------------- pages
+// ---------------------------------------------------------------- the start page
 
-function recordCard() {
-  if (recording) {
-    return el('section', { className: 'card' }, el('h1', {}, 'Recording'),
-      el('p', {}, 'Go back to your meeting. Keep this tab open. When the meeting ends, come back and click "Stop and write notes".'));
+/** Ask the server to be ready, and show when it is. */
+async function warm() {
+  if (now || !canRecord()) return;
+  try { speech = (await api('POST', '/warm')).ready; } catch { return; }
+  for (let i = 0; i < 40 && !speech; i++) {
+    drawReady();
+    await new Promise(done => setTimeout(done, 2500));
+    if (now) return;
+    try { speech = (await api('GET', '/warm')).ready; } catch { /* try again */ }
   }
-  if (!canRecord()) return el('section', { className: 'card' }, el('h1', {}, 'This browser cannot record'), el('p', {}, 'Open this page in Chrome or Edge on a computer.'));
-  const meeting = canRecordMeeting();
-  return el('section', { className: 'card' },
-    el('h1', {}, 'Record a meeting'),
-    el('ol', {},
-      el('li', {}, 'Open Google Meet or Teams in another tab of this browser and join.'),
-      el('li', {}, 'Click ', el('strong', {}, 'Record a meeting'), ', pick that tab and leave ', el('strong', {}, 'Also share tab audio'), ' on.'),
-      el('li', {}, 'Tell the others that you record, and get their consent.')),
-    el('label', { htmlFor: 'title' }, 'Title (optional)'),
-    el('input', { id: 'title', maxLength: 120, placeholder: 'The notes get a title if you leave this empty', autocomplete: 'off' }),
-    el('div', { className: 'row' },
-      meeting && el('button', { className: 'primary', onclick: action(() => start('meeting')) }, 'Record a meeting'),
-      el('button', { onclick: action(() => start('room')) }, 'Record people in this room')),
-    !meeting && el('p', { className: 'note' }, 'This browser cannot record an online meeting. Use Chrome or Edge on a computer.'),
-    el('details', {}, el('summary', {}, 'You use the Teams app, not the browser?'),
-      el('p', {}, 'Open the meeting link in Chrome or Edge and choose "Continue on this browser". It is the simplest way.'),
-      el('p', {}, 'On Windows you can also pick ', el('strong', {}, 'Entire screen'), ' and turn on ', el('strong', {}, 'Also share system audio'), '. This records each sound of the computer.'),
-      el('p', {}, 'The ', el('a', { href: DOWNLOAD, target: '_blank', rel: 'noopener' }, 'desktop app'), ' records any program and keeps the sound on your computer.')));
+  drawReady();
+}
+function drawReady() {
+  const r = $('ready');
+  if (r) r.replaceChildren(el('i', { class: speech ? 'dot good' : 'dot wait' }), speech ? 'Live text is ready' : 'The live text starts soon. You can record now.');
 }
 
-async function home() {
-  const { meetings } = await api('GET', '/meetings');
-  const rows = meetings.filter(m => m.id !== recording?.id).map(m => el('a', { className: 'meeting', href: `#/${m.id}` },
-    el('span', { className: 'name', dir: 'auto' }, m.title),
-    el('span', { className: 'when' }, `${day(m.createdAt)}${m.duration ? `, ${Math.max(1, Math.round(m.duration / 60))} min` : ''}`),
-    el('span', { className: `status ${m.status}` }, STATUS[m.status])));
-  const title = $('title')?.value;
-  page.replaceChildren(recordCard(), el('h2', {}, 'Your meetings'),
-    rows.length ? el('div', { className: 'list' }, ...rows) : el('p', { className: 'note' }, 'No meetings yet. Only you can see your meetings.'));
-  if (title && $('title')) $('title').value = title;
-  if (meetings.some(m => m.status === 'transcribing')) again(10_000);
+/** The hours of this month are used: say it before somebody shares a tab. */
+function limit() {
+  const box = $('problem');
+  if (!box || !person || person.usedHours < person.maxHours) return;
+  box.replaceChildren(icon('warn', 18), el('span', {}, `The team used its ${person.maxHours} hours for this month. Ask the owner of this website to raise the limit.`));
+  box.hidden = false;
+  for (const b of page.querySelectorAll('.choice')) b.disabled = true;
 }
 
-const bullets = items => el('ul', {}, ...items.map(t => el('li', { dir: 'auto' }, t)));
-function asText(m) {
-  const n = m.notes;
-  return [m.title, day(m.createdAt), '', 'Summary', ...n.summary.map(s => `- ${s}`),
-    ...(n.decisions.length ? ['', 'Decisions', ...n.decisions.map(s => `- ${s}`)] : []),
-    ...(n.tasks.length ? ['', 'Tasks', ...n.tasks.map(t => `- ${t.task}${t.owner ? ` (${t.owner})` : ''}${t.due ? `, ${t.due}` : ''}`)] : []),
-    ...(n.questions.length ? ['', 'Open questions', ...n.questions.map(s => `- ${s}`)] : [])].join('\n');
-}
-
-function notesView(m) {
-  const n = m.notes;
-  if (n?.empty) return el('section', { className: 'card' }, el('p', {}, 'Nobody spoke in this recording, or the meeting had no sound.'));
-  if (!n) {
-    return el('section', { className: 'card' }, el('p', {}, 'The summary could not be written. The transcript is below.'),
-      el('button', { className: 'primary', onclick: action(async () => { await api('POST', `/meetings/${m.id}/notes`); await route(); }) }, 'Write the summary again'));
+function home() {
+  if (!canRecord()) {
+    return el('div', { class: 'home' }, el('section', { class: 'stage' }, el('h1', {}, 'This browser cannot record'), el('p', { class: 'lead' }, /iPhone|iPad/.test(navigator.userAgent) ? 'Update your iPhone or iPad to the newest version, or record on a computer. You can read your meetings here.' : 'Open this page in Chrome, Edge or Brave to record. You can read your meetings here.')));
   }
-  return el('section', { className: 'card notes' },
-    el('h2', {}, 'Summary'), bullets(n.summary),
-    n.decisions.length > 0 && el('div', {}, el('h2', {}, 'Decisions'), bullets(n.decisions)),
-    n.tasks.length > 0 && el('div', {}, el('h2', {}, 'Tasks'), el('div', { className: 'scroll' }, el('table', {},
-      el('tr', {}, ...['Task', 'Who', 'When'].map(t => el('th', {}, t))),
-      ...n.tasks.map(t => el('tr', {}, ...[t.task, t.owner, t.due].map(v => el('td', { dir: 'auto' }, v || '-'))))))),
-    n.questions.length > 0 && el('div', {}, el('h2', {}, 'Open questions'), bullets(n.questions)),
-    el('p', { className: 'note' }, 'A computer wrote these notes. Check names, numbers and dates before you send them.'),
-    el('div', { className: 'row' }, el('button', { onclick: action(async e => {
-      await navigator.clipboard.writeText(asText(m));
-      const b = e.target; b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy the notes'; }, 1500);
-    }) }, 'Copy the notes')));
+  const online = canRecordMeeting();
+  const saved = { language: localStorage.getItem('language') ?? 'auto' };
+  const wave = new Wave(4);
+  const title = el('input', { id: 'title', maxLength: 120, placeholder: 'Title (optional)', autocomplete: 'off', 'aria-label': 'Title of the meeting', dir: 'auto',
+    onkeydown: e => { if (e.key === 'Enter') page.querySelector('.choice').click(); } });
+  const language = el('select', { 'aria-label': 'Language of the notes', onchange: () => localStorage.setItem('language', language.value) },
+    ...[['auto', 'Notes: same language'], ['en', 'Notes: English'], ['ar', 'Notes: Arabic']].map(([v, t]) => el('option', { value: v, selected: v === saved.language }, t)));
+  const problem = el('p', { id: 'problem', class: 'problem', role: 'alert', hidden: true });
+  const go = kind => action(async () => {
+    problem.hidden = true;
+    try { await start({ kind, title: title.value, language: language.value }); } catch (e) { problem.replaceChildren(icon('warn', 18), el('span', {}, e.message)); problem.hidden = false; }
+  });
+
+  // Two people talk in turns while nothing is recorded.
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let t = 0;
+  const breathe = () => {
+    t += 1 / 34;
+    const loud = Math.sin((t % 1) * Math.PI) ** 0.7 * (0.1 + 0.4 * Math.random()), other = 0.015 * Math.random();
+    wave.push(...(Math.floor(t) % 2 ? [other, loud] : [loud, other]));
+  };
+  for (let i = 0; i < 400; i++) breathe();
+  const timer = setInterval(() => { if (document.hidden) return; if (!still) breathe(); wave.draw(); }, still ? 1000 : 70);
+  leave = () => clearInterval(timer);
+  queueMicrotask(() => { wave.draw(); drawReady(); limit(); });
+
+  return el('div', { class: 'home' },
+    el('section', { class: 'stage' },
+      el('p', { id: 'ready', class: 'ready', role: 'status' }),
+      el('h1', {}, 'Talk. The notes write themselves.'),
+      wave.canvas,
+      el('div', { class: 'fields' }, title, language),
+      el('div', { class: 'choices' },
+        online && el('button', { class: 'choice main', onclick: go('online') }, icon('tab', 26), el('span', {}, el('b', {}, 'Record an online meeting'), el('small', {}, 'Google Meet, Teams or Zoom in a browser tab'))),
+        el('button', { class: `choice ${online ? '' : 'main'}`, onclick: go('room') }, icon('room', 26), el('span', {}, el('b', {}, 'Record this room'), el('small', {}, 'People around you, with the microphone')))),
+      problem,
+      el('p', { class: 'consent' }, 'Tell the others that you record, and get their consent.')),
+    online ? el('section', { class: 'how' },
+      el('h2', {}, 'When the browser asks what to share'),
+      el('ol', { class: 'steps' },
+        el('li', {}, el('div', { class: 'pic pick', 'aria-hidden': 'true' }, el('i'), el('i', { class: 'on' }), el('i')), el('p', {}, el('b', {}, 'Pick the tab of the meeting.'), ' A tab gives the best sound.')),
+        el('li', {}, el('div', { class: 'pic switch', 'aria-hidden': 'true' }, el('span', {}, 'Also share tab audio'), el('i')), el('p', {}, el('b', {}, 'Keep the tab audio on.'), ' Without it, only your voice is written.')),
+        el('li', {}, el('div', { class: 'pic share', 'aria-hidden': 'true' }, el('i'), el('b', {}, 'Share')), el('p', {}, el('b', {}, 'Click Share.'), ' No robot joins, and only the sound is saved.'))),
+      el('details', {}, el('summary', {}, 'You use the Teams or Zoom app?'),
+        el('p', {}, 'The browser cannot hear another program on a Mac. Open the meeting link in Chrome, Edge or Brave and choose "Continue on this browser" or "Join from your browser".'),
+        el('p', {}, 'On Windows you can also share the entire screen with "Also share system audio" on.'),
+        el('p', {}, 'The ', el('a', { href: DOWNLOAD, target: '_blank', rel: 'noopener' }, 'desktop app'), ' for Windows, Mac and Linux records any program and keeps the sound on your computer.')))
+      : el('section', { class: 'how' }, el('p', {}, 'To record an online meeting, open this page in Chrome, Edge or Brave on a computer.')));
 }
 
-async function one(id) {
-  const m = await api('GET', `/meetings/${id}`);
-  const title = el('input', { className: 'title', value: m.title, maxLength: 120, dir: 'auto', 'aria-label': 'Title of the meeting',
-    onchange: async () => { try { await api('PATCH', `/meetings/${id}`, { title: title.value }); } catch (e) { message(e.message); } } });
-  const parts = [el('a', { className: 'back', href: '#/' }, 'All meetings'), title,
-    el('p', { className: 'when' }, `${day(m.createdAt)}${m.duration ? `, ${time(m.duration)}` : ''}`)];
+// ---------------------------------------------------------------- one meeting
+
+const WORDS = {
+  en: { summary: 'Summary', decisions: 'Decisions', tasks: 'Tasks', questions: 'Open questions', you: 'You' },
+  ar: { summary: 'الملخص', decisions: 'القرارات', tasks: 'المهام', questions: 'أسئلة مفتوحة', you: 'أنت' },
+};
+const wordsFor = n => WORDS[isArabic([...n.summary, ...n.decisions].join(' ')) ? 'ar' : 'en'];
+/** The name of the person from the address: sara.ali@example.com is Sara Ali. */
+const myName = () => (person?.email ?? '').split('@')[0].split(/[^\p{L}]+/u).filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(' ') || 'You';
+const isMe = owner => ['you', 'أنت'].includes(owner.toLowerCase());
+const fullDate = (m, ar) => new Date(m.createdAt).toLocaleString(ar ? 'ar-u-nu-latn' : [], { day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+/** The notes as text for other people: with # and [ ] for a file, or plain for a message. */
+function asText(m, marked) {
+  const n = m.notes, w = wordsFor(n), ar = w === WORDS.ar, h = (t, level = '##') => (marked ? `${level} ${t}` : t), part = (t, items) => (items.length ? ['', h(t), ...(marked ? [''] : []), ...items] : []);
+  const task = t => [t.task, [isMe(t.owner) ? myName() : t.owner, t.due].filter(Boolean).join(ar ? '، ' : ', ')].filter(Boolean).join(' - ');
+  return [h(m.title, '#'), ...(marked ? [''] : []), fullDate(m, ar),
+    ...part(w.summary, n.summary.map(s => `- ${s}`)), ...part(w.tasks, n.tasks.map((t, i) => `- ${marked ? (m.ticks.includes(i) ? '[x] ' : '[ ] ') : ''}${task(t)}`)),
+    ...part(w.decisions, n.decisions.map(s => `- ${s}`)), ...part(w.questions, n.questions.map(s => `- ${s}`))].join('\n');
+}
+const transcriptText = m => m.transcript.map(s => `${m.names?.[s.who] ?? (s.who === 'You' ? myName() : s.who)} ${clock(s.start)}\n${s.text}`).join('\n\n');
+async function copy(text, message = 'Copied') {
+  try { await navigator.clipboard.writeText(text); } catch { throw new Error('The browser did not allow to copy. Click in the page and try again.'); }
+  toast(message, { ms: 1800 });
+}
+async function email(m) {
+  // Mail programs cut a long link, so long notes go through the clipboard.
+  const link = body => `mailto:?subject=${encodeURIComponent(m.title)}&body=${encodeURIComponent(body)}`;
+  let to = link(asText(m));
+  if (to.length > 1900) { await copy(asText(m), 'The notes are copied. Paste them in the email.'); to = link(''); }
+  location.href = to;
+}
+function download(name, text) {
+  const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/markdown' })), download: `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim()}.md` });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function notesView(m, fresh) {
+  const n = m.notes;
+  if (n?.empty) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'Nobody spoke in this recording'), el('p', {}, m.kind === 'online' ? 'If people did speak, the tab had no sound. Next time, keep "Also share tab audio" on.' : 'If people did speak, check the microphone of this computer.'));
+  if (!n) return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'The summary did not work'), el('p', {}, 'Your transcript is safe. You can try the summary again.'), el('button', { class: 'primary', onclick: action(() => again(m)) }, 'Write the summary'));
+  const w = wordsFor(n), rtl = w === WORDS.ar;
+  const part = (key, items) => items.length > 0 && el('section', { class: `part ${key}` }, el('h2', {}, w[key]), items);
+  const list = items => (items.length ? [el('ul', {}, items.map(t => el('li', { dir: dirOf(t) }, inOrder(t))))] : []);
+  const tasks = n.tasks.map((t, i) => el('li', {}, el('label', { class: 'task' },
+    el('input', { type: 'checkbox', checked: m.ticks.includes(i), onchange: async e => {
+      const box = e.target;
+      m.ticks = box.checked ? [...m.ticks, i] : m.ticks.filter(x => x !== i);
+      try { await api('PUT', `/meetings/${m.id}/ticks`, { done: m.ticks }); } catch (x) { box.checked = !box.checked; m.ticks = box.checked ? [...m.ticks, i] : m.ticks.filter(y => y !== i); failed(x); }
+    } }),
+    el('span', { class: 'what', dir: dirOf(t.task) }, inOrder(t.task)), (t.owner || t.due) && el('span', { class: 'chips' }, t.owner && el('span', { class: `chip ${isMe(t.owner) ? 'you' : ''}`, dir: 'auto' }, isMe(t.owner) ? w.you : t.owner), t.due && el('span', { class: 'chip due', dir: 'auto' }, t.due)))));
+  return el('article', { class: `notes ${fresh ? 'fresh' : ''}`, dir: rtl ? 'rtl' : 'ltr', lang: rtl ? 'ar' : null },
+    part('summary', list(n.summary)), part('tasks', tasks.length ? [el('ul', { class: 'todo' }, tasks)] : []), part('decisions', list(n.decisions)), part('questions', list(n.questions)),
+    el('p', { class: 'checked', dir: 'ltr', lang: 'en' }, 'AI wrote these notes. Check names, numbers and dates before you send them.'));
+}
+
+function transcriptView(m) {
+  if (!m.transcript?.length) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'There is no text'), el('p', {}, 'Nobody spoke in this recording.'));
+  const rename = action(async () => {
+    const others = await askText({ title: 'Who was the other person?', text: 'If you met one person, the transcript shows this name in place of "Others". Leave it empty for a group.', label: 'Name', value: m.names?.Others ?? '', button: 'Save' });
+    if (others === null) return;
+    Object.assign(m, { names: undefined }, await api('PATCH', `/meetings/${m.id}`, { others }));
+    await show();
+    if (m.notes?.summary && others) toast('Saved. Write the notes again with this name?', { action: 'Write again', run: () => again(m).catch(failed), ms: 9000 });
+  });
+  const others = m.transcript.some(s => s.who === 'Others');
+  const box = el('div', { class: 'lines still' }, m.transcript.map(s => line(s, m.names)));
+  const filter = el('input', { type: 'search', dir: 'auto', placeholder: 'Find in the transcript', 'aria-label': 'Find in the transcript', oninput: () => {
+    const q = filter.value.trim();
+    let n = 0;
+    [...box.children].forEach((p, i) => { const s = m.transcript[i], hit = !q || plain(s.text).includes(plain(q)); p.hidden = !hit; n += hit; p.querySelector('.said').replaceChildren(...(q ? pieces(s.text, [q]).map(([t, hit]) => (hit ? el('mark', {}, t) : t)) : inOrder(s.text))); });
+    none.hidden = n > 0;
+  } });
+  const none = el('p', { class: 'empty', role: 'status', hidden: true }, 'These words are not in the transcript.');
+  return el('div', {}, el('div', { class: 'tools' }, el('label', { class: 'search' }, filter), others && el('button', { onclick: rename }, icon('edit', 16), m.names?.Others ? 'Change the name' : 'Name the other person'),
+    el('button', { onclick: action(() => copy(transcriptText(m), 'Transcript copied')) }, icon('copy', 16), 'Copy')), box, none);
+}
+
+function padView(m) {
+  const status = el('span', { class: 'quiet', role: 'status' });
+  onPad(state => { status.textContent = state === 'Not saved' ? 'No connection. Your text is safe in this browser and is sent later.' : state; });
+  const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Your own notes. Only you see them. When you write the notes again, they are used too.', 'aria-label': 'Your own notes',
+    oninput: () => { m.pad = pad.value; typed(m.id, m.pad); } });
+  return el('div', {}, pad, el('div', { class: 'tools' }, status, el('button', { onclick: action(async () => { await sendPads(); await again(m); }) }, icon('again', 16), 'Write the notes again with this')));
+}
+
+async function again(m, wish) {
+  const close = toast(wish?.undo ? 'Bringing the old notes back' : 'Writing the notes again', { ms: 90_000 }), had = !!m.notes?.summary, old = page.querySelector('.notes');
+  old?.classList.add('busy');
+  let got;
+  try { got = await api('POST', `/meetings/${m.id}/notes`, wish ?? {}); } finally { close(); old?.classList.remove('busy'); }
+  Object.assign(m, { notesError: undefined }, got);
+  const row = meetings?.find(x => x.id === m.id);
+  if (row) row.title = m.title;
+  drawList();
+  if (location.hash.startsWith(`#/${m.id}`)) { shown = m; if (location.hash === `#/${m.id}`) await show(true); else location.hash = `#/${m.id}`; }
+  if (!wish?.undo) toast('The new notes are ready', had ? { action: 'Undo', run: () => again(m, { undo: true }).catch(failed), ms: 9000 } : {});
+}
+
+function remove(m) {
+  hiddenNow.add(m.id);
+  shown = null;
+  location.hash = '#/';
+  drawList();
+  let undone = false; // or really deleted
+  const real = () => { if (!undone && hiddenNow.has(m.id)) { undone = true; removeEventListener('pagehide', real); return api('DELETE', `/meetings/${m.id}`, undefined, { keepalive: true }).then(() => { meetings = meetings.filter(x => x.id !== m.id); }, e => { failed(e); }).finally(() => { hiddenNow.delete(m.id); drawList(); }); } };
+  addEventListener('pagehide', real);
+  toast(`"${short(m.title)}" is deleted`, { action: 'Undo', ms: 7000, done: real, run: () => { undone = true; removeEventListener('pagehide', real); hiddenNow.delete(m.id); drawList(); location.hash = `#/${m.id}`; } });
+}
+
+function more(e, m) {
+  const n = m.notes?.summary && m.notes, spoken = m.transcript?.length > 0;
+  const as = (v, t) => [t, 'again', () => again(m, { language: v }).catch(failed), '', (m.language ?? 'auto') === v];
+  menu(e.currentTarget, [
+    n && ['Send by email', 'mail', () => email(m).catch(failed)],
+    n && ['Save as a file', 'save', () => download(m.title, asText(m, true) + (spoken ? `\n\n## Transcript\n\n${transcriptText(m)}\n` : '\n'))],
+    n && ['Print or save as PDF', 'print', () => { location.hash = `#/${m.id}`; setTimeout(() => print(), 150); }],
+    ...(m.status === 'ready' && spoken ? [n && null, el('p', { class: 'menu-title' }, 'Write the notes again'), as('auto', 'In the language of the meeting'), as('en', 'In English'), as('ar', 'In Arabic')] : []),
+    (n || spoken) && null,
+    !m.live && ['Delete', 'trash', () => remove(m), 'danger'],
+  ].filter(i => i !== undefined && i !== 0 && i !== ''));
+}
+
+// Questions about a meeting. They stay until the page is loaded again, and an answer goes on when the person looks elsewhere.
+const talks = new Map(); // meeting id -> { items, coming: the answer until now or null, draw, back }
+const IDEAS = ['What did I promise to do?', 'Write a follow-up email', 'What was not decided?'];
+function askBox(m) {
+  if (!talks.has(m.id)) talks.set(m.id, { items: [], coming: null });
+  const talk = talks.get(m.id);
+  const log = el('div', { class: 'talk' });
+  const input = el('textarea', { rows: 1, placeholder: 'Ask about this meeting', 'aria-label': 'Ask about this meeting', dir: 'auto', maxLength: 2000,
+    oninput: () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 140)}px`; can(); },
+    onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(input.value); } } });
+  const send = el('button', { class: 'round primary', 'aria-label': 'Ask', disabled: true, onclick: () => ask(input.value) }, icon('send', 18));
+  const can = () => { send.disabled = !input.value.trim() || talk.coming !== null; };
+  const ideas = el('div', { class: 'ideas' }, IDEAS.map(t => el('button', { onclick: () => ask(t) }, t)));
+  // On a phone the whole window scrolls, on a computer only the page.
+  const scroller = () => (page.scrollHeight > page.clientHeight + 1 ? page : document.scrollingElement);
+  const toEnd = () => { const s = scroller(); s.scrollTop = s.scrollHeight; };
+  const bubble = (role, content) => el('div', { class: `bubble ${role}`, dir: typeof content === 'string' ? dirOf(content) : null }, typeof content === 'string' ? inOrder(content) : content);
+  const reply = q => el('div', { class: 'reply' }, bubble('assistant', q.content), el('button', { class: 'round', 'aria-label': 'Copy the answer', title: 'Copy', onclick: action(() => copy(q.content)) }, icon('copy', 16)));
+  let wait = null;
+  talk.draw = more => {
+    const s = scroller(), low = s.scrollHeight - s.scrollTop - s.clientHeight < 160;
+    if (more && wait?.isConnected) { wait.textContent = talk.coming; wait.dir = dirOf(talk.coming); }
+    else {
+      wait = talk.coming === null ? null : bubble('assistant', talk.coming || el('span', { class: 'dots', role: 'img', 'aria-label': 'Thinking' }, el('i'), el('i'), el('i')));
+      log.replaceChildren(...talk.items.map(q => (q.role === 'user' ? bubble('user', q.content) : reply(q))), ...(wait ? [wait] : []));
+      ideas.hidden = talk.items.length > 0;
+      can();
+    }
+    if (low && log.isConnected && talk.items.length) toEnd();
+  };
+  talk.back = text => { if (!input.value) { input.value = text; can(); } };
+  async function ask(text) {
+    text = text.trim();
+    if (!text || talk.coming !== null) return;
+    input.value = ''; input.style.height = 'auto';
+    talk.items.push({ role: 'user', content: text });
+    talk.coming = '';
+    talk.draw();
+    if (!onPhone) input.focus({ preventScroll: true });
+    toEnd();
+    try {
+      const got = await stream(`/meetings/${m.id}/ask`, { questions: talk.items.slice(-9) }, t => { talk.coming = t; talk.draw(true); });
+      talk.items.push({ role: 'assistant', content: got.trim() || 'No answer came. Ask again.' });
+      announce(got);
+    } catch (e) { talk.items.pop(); talk.back(text); failed(e); }
+    talk.coming = null;
+    talk.draw();
+  }
+  talk.draw();
+  return [el('section', { class: 'ask', 'aria-label': 'Questions and answers' }, log, ideas), el('div', { class: 'composer' }, input, send)];
+}
+
+const TABS = [['', 'Notes'], ['transcript', 'Transcript'], ['mine', 'My notes']];
+let shown = null; // the meeting that is on the page
+
+function meetingView(m, tab, fresh) {
+  const title = el('textarea', { class: 'title', rows: 1, value: m.title, maxLength: 120, dir: 'auto', 'aria-label': 'Title of the meeting', spellcheck: false,
+    oninput: () => fit(), onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); title.blur(); } if (e.key === 'Escape') { title.value = m.title; title.blur(); } },
+    onchange: action(async () => {
+      if (!title.value.trim()) { title.value = m.title; return; }
+      let got;
+      try { got = await api('PATCH', `/meetings/${m.id}`, { title: title.value }); } catch (e) { title.value = m.title; fit(); throw e; }
+      m.title = title.value = got.title; m.named = true;
+      const row = meetings?.find(x => x.id === m.id);
+      if (row) row.title = got.title;
+      document.title = `${got.title} - Meeting Notes`;
+      drawList(); fit();
+    }) });
+  const fit = () => { title.style.height = 'auto'; title.style.height = `${title.scrollHeight}px`; };
+  requestAnimationFrame(fit);
+  const ready = m.status === 'ready';
+  const has = ready && m.notes?.summary;
+  const tabs = el('div', { class: 'tabs', role: 'tablist', onkeydown: e => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    const at = TABS.findIndex(([id]) => id === tab), to = TABS.at((at + step) % TABS.length)[0];
+    location.hash = `#/${m.id}${to && `/${to}`}`;
+    setTimeout(() => page.querySelector('[role=tab][aria-selected=true]')?.focus(), 30);
+  } }, TABS.map(([id, text]) => el('a', { role: 'tab', id: `tab-${id || 'notes'}`, 'aria-selected': String(id === tab), 'aria-controls': 'panel', tabindex: id === tab ? 0 : -1, href: `#/${m.id}${id && `/${id}`}` }, text)));
+  return el('div', { class: 'meeting' },
+    el('header', { class: 'head' },
+      el('a', { class: 'back', href: '#/' }, icon('back', 18), 'Meetings'),
+      el('h1', { class: 'hidden' }, m.title), title,
+      el('div', { class: 'meta' }, el('span', { class: 'on-screen' }, `${dayName(m.createdAt, true)}, ${hour(m.createdAt)}`), el('span', { class: 'on-paper', dir: m.notes?.summary && wordsFor(m.notes) === WORDS.ar ? 'rtl' : 'ltr' }, fullDate(m, m.notes?.summary && wordsFor(m.notes) === WORDS.ar)), m.duration && el('span', {}, length(m.duration)),
+        el('div', { class: 'actions' }, has && el('button', { 'aria-label': 'Copy notes', title: 'Copy notes', onclick: action(() => copy(asText(m), 'Notes copied')) }, icon('copy', 16), el('span', { class: 'wide' }, 'Copy notes')),
+          el('button', { class: 'round', 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: e => more(e, m) }, icon('more', 20)))),
+      ready && tabs),
+    el('div', { id: 'panel', role: ready ? 'tabpanel' : null, 'aria-labelledby': ready ? `tab-${tab || 'notes'}` : null }, ready ? (tab === 'transcript' ? transcriptView(m) : tab === 'mine' ? padView(m) : notesView(m, fresh)) : stateView(m)),
+    ready && m.transcript?.length > 0 && tab !== 'mine' && askBox(m));
+}
+
+/** A meeting without notes: not finished, in work, or failed. */
+function stateView(m) {
+  if (m.status === 'failed') return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'This recording has no text'), el('p', {}, m.error));
+  if (m.status === 'recording' && m.live) return el('div', { class: 'nothing' }, icon('mic', 32), el('h2', {}, 'This meeting is being recorded'), el('p', {}, 'It runs in another tab or on another device. The notes come here when it ends.'), el('button', { onclick: () => show() }, 'Look again'));
   if (m.status === 'recording') {
-    parts.push(el('section', { className: 'card' }, el('p', {}, 'This recording was not finished, for example because the tab was closed. The sound until then is saved.'),
-      el('button', { className: 'primary', onclick: action(async () => { await api('POST', `/meetings/${id}/finish`, {}); await route(); }) }, 'Write notes from the saved part')));
+    return el('div', { class: 'nothing' }, icon('mic', 32), el('h2', {}, 'This recording was not finished'), el('p', {}, 'The tab was closed or lost its connection. The sound until then is saved.'),
+      el('button', { class: 'primary', onclick: action(async () => { await api('POST', `/meetings/${m.id}/finish`, {}); await load(); await show(); }) }, 'Write the notes from the saved part'));
   }
-  if (m.status === 'transcribing') {
-    parts.push(el('section', { className: 'card' }, el('h2', {}, 'Writing the notes'),
-      el('p', {}, 'This takes some minutes, longer for a long meeting. You can close this page and come back later.'), el('progress', {})));
-    again(8000);
-  }
-  if (m.status === 'failed') parts.push(el('section', { className: 'card' }, el('p', {}, m.error)));
-  if (m.status === 'ready') parts.push(notesView(m));
-  if (m.transcript?.length) {
-    parts.push(el('details', { className: 'card transcript', open: !m.notes?.summary }, el('summary', {}, 'Transcript'),
-      ...m.transcript.map(s => el('p', {}, el('span', { className: `who ${s.who}` }, `${s.who} ${time(s.start)}`), el('span', { dir: 'auto' }, s.text)))));
-  }
-  parts.push(el('button', { className: 'quiet', onclick: action(async () => {
-    if (!confirm('Delete this meeting, with its notes and transcript? You cannot undo this.')) return;
-    await api('DELETE', `/meetings/${id}`);
-    location.hash = '#/';
-  }) }, 'Delete this meeting'));
-  page.replaceChildren(...parts);
+  return el('div', { class: 'writing' }, el('div', { class: 'writing-top' }, el('span', { class: 'spinner big' }), el('div', {}, el('h2', { id: 'step', role: 'status' }, 'Writing the last words'), el('p', { id: 'step-text' }, 'This takes some seconds.'))),
+    el('div', { class: 'ghost', 'aria-hidden': 'true' }, el('i'), el('i'), el('i'), el('i'), el('i'), el('i')), el('div', { id: 'text', class: 'lines still' }));
 }
 
-/** Load the page again later, but not while the person types. */
-function again(ms) { refresh = setTimeout(() => (document.activeElement?.tagName === 'INPUT' ? again(ms) : route()), ms); }
-async function route() {
-  clearTimeout(refresh);
-  const id = location.hash.slice(2);
-  try { await (id && id !== recording?.id ? one(id) : home()); } catch (e) {
-    if (!page.children.length) page.replaceChildren(el('a', { href: '#/', className: 'back' }, 'All meetings'));
-    message(e.message);
+/** While the notes are written: show the text that is there, and go to the notes when they are ready. */
+function follow(m) {
+  let timer = null, over = false, lines = [];
+  const began = Date.now();
+  leave = () => { over = true; clearTimeout(timer); };
+  const look = async () => {
+    try {
+      const [got, live] = await Promise.all([api('GET', `/meetings/${m.id}`), api('GET', `/meetings/${m.id}/live?from=0`)]);
+      if (over) return;
+      if (got.status !== 'transcribing') {
+        shown = got;
+        await load();
+        if (over) return;
+        announce(got.status === 'ready' ? 'The notes are ready' : 'This recording has no text');
+        return show(true);
+      }
+      lines = got.transcript ?? (live.lines.length ? live.lines : lines);
+      $('text').replaceChildren(...lines.slice(-6).map(s => line(s, m.names)));
+      const left = Math.max(0, m.duration - live.upto), slow = Date.now() - began > 4000;
+      const say = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+      say('step', got.transcript ? 'Writing the notes' : live.ready ? 'Writing the last words' : 'Starting the speech server');
+      say('step-text', got.transcript ? 'Almost there.' : !live.ready ? 'This takes about half a minute. You can close this page, the notes come anyway.'
+        : slow && left > 40 ? `${length(left)} of sound to go. You can close this page, the notes come anyway.` : 'This takes some seconds.');
+    } catch (e) { if (e.status === 404) return show(); }
+    if (!over) timer = setTimeout(look, 1000);
+  };
+  timer = setTimeout(look, 500);
+}
+
+// ---------------------------------------------------------------- the pages
+
+let turn = 0;
+async function show(fresh = false) {
+  const mine = ++turn;
+  leave(); leave = () => {};
+  onPad(() => {});
+  const [id, tab = ''] = location.hash.startsWith('#/') ? location.hash.slice(2).split('/') : [''];
+  document.body.classList.toggle('at-list', !id);
+  document.body.classList.toggle('at-room', id === 'live');
+  drawList();
+  const put = (view, top = true, name = 'Meeting Notes') => {
+    const had = document.activeElement, was = !had || had === document.body || page.contains(had) || had.closest('.item, .new, .now, .skip, .brand, .toast'), onTab = had?.role === 'tab';
+    page.replaceChildren(view);
+    page.setAttribute('aria-label', name);
+    if (top) page.scrollTop = 0;
+    // The keyboard and a screen reader go on at the new content. The first page does not take the focus.
+    if (was && mine > 1) (onTab && page.querySelector('[role=tab][aria-selected=true]') || page).focus({ preventScroll: true });
+  };
+  if (id === 'live' && !now) { location.replace('#/'); return; }
+  document.title = 'Meeting Notes';
+  if (id === 'live' || (id && id === now?.meeting.id)) return put(room(), true, 'Recording');
+  if (!id) return put(now ? room() : home());
+  try {
+    if (hiddenNow.has(id)) throw Object.assign(new Error(), { status: 404 });
+    if (shown?.id !== id) {
+      page.replaceChildren(el('div', { class: 'meeting' }, el('div', { class: 'ghost', 'aria-label': 'Loading' }, el('i'), el('i'), el('i'), el('i'))));
+      const m = await api('GET', `/meetings/${id}`);
+      if (mine !== turn) return;
+      shown = m;
+      m.pad = unsavedPad(id) ?? m.pad;
+    } else if (!fresh && shown.status !== 'ready') {
+      const m = await api('GET', `/meetings/${id}`);
+      if (mine !== turn) return;
+      shown = m;
+    }
+    const same = page.querySelector('.meeting')?.dataset.id === id;
+    const view = meetingView(shown, tab, fresh);
+    view.dataset.id = id;
+    put(view, !same || fresh, shown.title);
+    document.title = `${shown.title} - Meeting Notes`;
+    if (shown.status === 'transcribing') follow(shown);
+  } catch (e) {
+    if (mine !== turn) return;
+    put(el('div', { class: 'meeting' }, el('a', { class: 'back', href: '#/' }, icon('back', 18), 'Meetings'), el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, e.status === 404 ? 'This meeting is not here' : 'This page did not load'), el('p', {}, e.status === 404 ? 'It was deleted, or it belongs to another person.' : e.message),
+      e.status !== 404 && el('button', { onclick: () => show() }, 'Try again'))));
   }
 }
-window.addEventListener('hashchange', route);
-api('GET', '/me').then(me => { $('person').textContent = me.email; }, () => {});
-route();
+
+function account(e) {
+  const theme = localStorage.getItem('theme') ?? 'auto';
+  const set = v => { localStorage.setItem('theme', v); document.documentElement.dataset.theme = v; };
+  menu(e.currentTarget, [
+    el('div', { class: 'who-am-i' }, el('b', {}, person?.email ?? ''), person && el('span', {}, `The team used ${person.usedHours} of ${person.maxHours} hours this month`)), null,
+    el('p', { class: 'menu-title' }, 'Appearance'), ['Same as my device', 'screen', () => set('auto'), '', theme === 'auto'], ['Light', 'sun', () => set('light'), '', theme === 'light'], ['Dark', 'moon', () => set('dark'), '', theme === 'dark'],
+    ...(onPhone ? [] : [null, ['Get the desktop app', 'save', () => open(DOWNLOAD, '_blank', 'noopener')]]),
+  ]);
+}
+
+onChange(id => {
+  drawNow();
+  if (id) { shown = null; if (meetings) load().catch(failed); }
+  else load().catch(failed);
+});
+$('new').append(icon('plus', 18), 'New recording');
+$('account').addEventListener('click', account);
+$('search').addEventListener('input', search);
+// On a phone, the list takes the place of the start page while somebody searches.
+$('search').addEventListener('focus', () => document.body.classList.add('searching'));
+$('search').addEventListener('blur', () => { if (!$('search').value) document.body.classList.remove('searching'); });
+$('search').addEventListener('keydown', e => { if (e.key === 'Escape') { $('search').value = ''; search(); $('search').blur(); } if (e.key === 'Enter') searchNow().then(() => $('list').querySelector('a')?.click(), failed); });
+addEventListener('keydown', e => {
+  const field = document.activeElement?.matches('input:not([type=checkbox]), textarea, select');
+  if (field || document.querySelector('dialog[open], .menu')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key === 'z') { const undo = [...document.querySelectorAll('.toast:not(.leaving) [data-action]')].findLast(b => b.textContent === 'Undo'); if (undo) { e.preventDefault(); undo.click(); } }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); $('search').focus(); }
+});
+$('skip').addEventListener('click', () => page.focus());
+addEventListener('hashchange', () => show());
+addEventListener('offline', () => toast('No connection. Your recordings are safe.', { kind: 'error' }));
+let away = Date.now();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { away = Date.now(); return; }
+  if (Date.now() - away > 60_000 && !now) { speech = false; warm(); load().catch(() => {}); }
+});
+
+show();
+load().catch(failed);
+api('GET', '/me').then(me => { person = me; $('account').textContent = me.email[0]; limit(); }, () => {});
+warm();
+
+/** Sound that an earlier page could not send, for example after a crash. */
+const rescue = () => sendLeft().then(n => { if (n) { toast('Sound of an earlier recording is saved now.'); load().catch(() => {}); } }, () => {});
+rescue();
+addEventListener('online', rescue);

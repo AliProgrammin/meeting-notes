@@ -120,18 +120,25 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 `web/` is one Node 22 server without a database and one page without a build step. It keeps everything in one S3 bucket.
 
+The page sends the sound in pieces of 2.5 seconds. A speech server, which starts when somebody opens the page, writes the text while people talk. After the end, only the last seconds remain. Then the website writes the notes, and the sound is deleted.
+
 | Part | File |
 | --- | --- |
 | Server, access rules, monthly limit of hours | [server.mjs](web/server.mjs) |
 | Files in S3, or in a folder for development | [store.mjs](web/store.mjs) |
-| Summary through an OpenAI-compatible gateway | [notes.mjs](web/notes.mjs) |
-| Recording of the meeting tab and the microphone | [public/capture.js](web/public/capture.js) |
-| Speech to text on a server that starts for a meeting and then deletes itself | [worker/worker.py](web/worker/worker.py) |
+| Notes and answers through an OpenAI-compatible gateway | [notes.mjs](web/notes.mjs) |
+| Sound of the meeting tab and the microphone | [public/capture.js](web/public/capture.js) |
+| The page during a recording | [public/room.js](web/public/room.js) |
+| List, start page and the page of a meeting | [public/app.js](web/public/app.js) |
+| Elements, menus, messages and calls to the server | [public/ui.js](web/public/ui.js) |
+| Live speech to text, on a server that deletes itself after 4 minutes with no work | [worker/worker.py](web/worker/worker.py) |
 | Setup of the speech servers | [worker/setup.sh](web/worker/setup.sh), [worker/deploy.py](web/worker/deploy.py) |
 
 - Run it: `npm ci && DATA_DIR=/tmp/meetings DEV_USER=me@example.com node server.mjs` in `web/`. Test it: `npm test`.
 - It has no sign-in of its own. It believes the `X-Gate-User` header, so it must stay behind a proxy that sets this header and removes it from the request of the visitor.
-- Keep the two tracks separate: `mic` is "You" and `tab` is "Others".
+- Keep the two tracks separate: `mic` is "You" and `tab` is "Others". The design shows them in two colors everywhere: "You" is blue and "Others" is teal.
+- After a change in `worker.py`, run `deploy.py` again. New servers use it. To hear it on your computer: `worker.py --files mic.webm tab.webm`.
+- The page has a strict content policy: no inline script or style, and nothing from another website.
 - This repository is public. Put no account number, bucket name, internal address or key in it.
 
 ## Verification and Privacy

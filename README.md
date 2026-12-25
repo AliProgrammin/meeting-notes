@@ -45,9 +45,12 @@ For meetings in Arabic, open **Settings > Transcription** and select **Local Whi
 
 The website is for people who cannot install the app. Ask the person who sent you here for its address.
 
-1. Open Google Meet or Teams in Chrome or Edge, and join.
-2. Open the website in another tab, click **Record a meeting** and pick the tab of the meeting. Leave **Also share tab audio** on.
-3. Click **Stop and write notes** at the end. The notes are ready some minutes later.
+1. Open Google Meet, Teams or Zoom in Chrome, Edge or Brave, and join.
+2. Open the website in another tab, click **Record an online meeting** and pick the tab of the meeting. Leave **Also share tab audio** on.
+3. The text comes while people talk. You can type your own notes beside it.
+4. Click **End and write notes**. The summary, tasks and decisions are ready some seconds later, in English or Arabic. You can also ask questions about the meeting.
+
+For people in one room, click **Record this room**.
 
 The Teams app does not run in a tab: choose **Continue on this browser** when you open the meeting link.
 

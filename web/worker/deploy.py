@@ -2,8 +2,9 @@
 
   python3 deploy.py --bucket <bucket of the website> --image <AMI from setup.sh> --region <region> [--profile <name>]
 
-A new file below jobs/ calls a small function, which starts a spot server. The server writes the transcripts and
-deletes itself after 3 minutes with no work. With no meetings, nothing runs. Each 30 minutes the function also
+A new file below jobs/ (a recording started) or warm/now (somebody opened the page) calls a small function, which starts
+a spot server. The server writes the text while people talk, and deletes itself after 4 minutes with no work. With no
+visitors, nothing runs. Each 30 minutes the function also
 removes a server that has no work, in case one failed at start.
 """
 import argparse
@@ -17,17 +18,20 @@ import time
 import zipfile
 
 NAME = "meetings-ai-worker"
-MAX_SERVERS = 2
-KINDS = ["c8g.2xlarge", "c7g.2xlarge", "m8g.2xlarge", "m7g.2xlarge"]
-FUNCTION = f'''import boto3, os
+MAX_SERVERS = 4
+MEETINGS_PER_SERVER = 3
+KINDS = ["c8g.2xlarge", "m8g.2xlarge", "c7g.2xlarge", "m7g.2xlarge"]
+FUNCTION = f'''import boto3, os, time
 def handler(event, context):
-    asg, s3 = boto3.client("autoscaling"), boto3.client("s3")
-    jobs = s3.list_objects_v2(Bucket=os.environ["BUCKET"], Prefix="jobs/").get("KeyCount", 0)
+    asg, s3, bucket = boto3.client("autoscaling"), boto3.client("s3"), os.environ["BUCKET"]
+    jobs = s3.list_objects_v2(Bucket=bucket, Prefix="jobs/").get("KeyCount", 0)
+    warm = s3.list_objects_v2(Bucket=bucket, Prefix="warm/now").get("Contents")
+    visit = bool(warm) and time.time() - warm[0]["LastModified"].timestamp() < 90
     now = asg.describe_auto_scaling_groups(AutoScalingGroupNames=["{NAME}"])["AutoScalingGroups"][0]["DesiredCapacity"]
-    want = min(jobs, {MAX_SERVERS})
+    want = min(max(-(-jobs // {MEETINGS_PER_SERVER}), int(visit)), {MAX_SERVERS})
     if want > now or (want == 0 and now and "Records" not in event):
         asg.set_desired_capacity(AutoScalingGroupName="{NAME}", DesiredCapacity=want)
-    return {{"jobs": jobs, "before": now, "want": want}}
+    return {{"jobs": jobs, "visit": visit, "before": now, "want": want}}
 '''
 
 a = argparse.ArgumentParser()
@@ -62,14 +66,15 @@ def role(name, service, statements, managed):
 
 new = role(NAME, "ec2.amazonaws.com", [
     {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket_arn},
-    {"Effect": "Allow", "Action": ["s3:GetObject", "s3:DeleteObject"], "Resource": [f"{bucket_arn}/{p}/*" for p in ("audio", "jobs", "claims")]},
-    {"Effect": "Allow", "Action": "s3:PutObject", "Resource": [f"{bucket_arn}/claims/*", f"{bucket_arn}/meetings/*/transcript.json"]},
+    {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"{bucket_arn}/system/*"},
+    {"Effect": "Allow", "Action": ["s3:GetObject", "s3:DeleteObject"], "Resource": [f"{bucket_arn}/{p}" for p in ("audio/*", "jobs/*", "claims/*", "warm/*", "meetings/*/live.json")]},
+    {"Effect": "Allow", "Action": "s3:PutObject", "Resource": [f"{bucket_arn}/{p}" for p in ("claims/*", "warm/ready", "meetings/*/live.json", "meetings/*/transcript.json")]},
     {"Effect": "Allow", "Action": "autoscaling:TerminateInstanceInAutoScalingGroup", "Resource": group_arn},
 ], "AmazonSSMManagedInstanceCore")
 if aws("iam", "create-instance-profile", "--instance-profile-name", NAME, ok=["EntityAlreadyExists"]):
     aws("iam", "add-role-to-instance-profile", "--instance-profile-name", NAME, "--role-name", NAME)
 new |= role(f"{NAME}-start", "lambda.amazonaws.com", [
-    {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket_arn, "Condition": {"StringLike": {"s3:prefix": "jobs/*"}}},
+    {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket_arn, "Condition": {"StringLike": {"s3:prefix": ["jobs/*", "warm/*"]}}},
     {"Effect": "Allow", "Action": "autoscaling:DescribeAutoScalingGroups", "Resource": "*"},
     {"Effect": "Allow", "Action": "autoscaling:SetDesiredCapacity", "Resource": group_arn},
 ], "service-role/AWSLambdaBasicExecutionRole")
@@ -83,10 +88,17 @@ subnets = ",".join(s["SubnetId"] for s in aws("ec2", "describe-subnets", "--filt
 
 code = base64.b64encode(gzip.compress(pathlib.Path(__file__).with_name("worker.py").read_bytes())).decode()
 start = f"""#!/bin/bash
-echo {code} | base64 -d | gunzip > /opt/worker/worker.py
-cd /opt/worker
-export BUCKET={args.bucket} AWS_DEFAULT_REGION={args.region} HF_HOME=/opt/worker/hf HF_HUB_OFFLINE=1
-exec bin/python -u worker.py > /var/log/worker.log 2>&1
+mkdir -p /dev/shm/w && cd /dev/shm/w
+echo {code} | base64 -d | gunzip > worker.py
+export BUCKET={args.bucket} AWS_DEFAULT_REGION={args.region} AWS_REGION={args.region}
+export WHISPER_MODEL=/dev/shm/w/model PYTHONPATH=/dev/shm/w/lib MAX_JOBS={MEETINGS_PER_SERVER + 1}
+set -o pipefail
+# After an error, try again on this server. The console of the server keeps the log when the server is gone.
+for try in 1 2 3 4 5; do
+  if [ -f ready ] || {{ s5cmd cat s3://{args.bucket}/system/worker.tar | tar x && touch ready; }}; then python3 -u worker.py && break; fi
+  sleep 2
+done 2>&1 | tee /var/log/worker.log > /dev/console
+poweroff
 """
 assert len(start) < 16000, "user data has a limit of 16 KB"
 template = {
@@ -127,7 +139,8 @@ aws("lambda", "add-permission", "--function-name", fn, "--statement-id", "clock"
     "--source-arn", rule, ok=["ResourceConflict"])
 aws("events", "put-targets", "--rule", fn, "--targets", json.dumps([{"Id": "start", "Arn": arn}]))
 aws("s3api", "put-bucket-notification-configuration", "--bucket", args.bucket, "--notification-configuration", json.dumps({"LambdaFunctionConfigurations": [
-    {"Id": "jobs", "LambdaFunctionArn": arn, "Events": ["s3:ObjectCreated:*"], "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "jobs/"}]}}}]}))
+    {"Id": prefix[:4], "LambdaFunctionArn": arn, "Events": ["s3:ObjectCreated:*"], "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": prefix}]}}}
+    for prefix in ("jobs/", "warm/now")]}))
 aws("s3api", "put-bucket-lifecycle-configuration", "--bucket", args.bucket, "--lifecycle-configuration", json.dumps({"Rules": [
     {"ID": "old-sound", "Status": "Enabled", "Filter": {"Prefix": "audio/"}, "Expiration": {"Days": 7}}]}))
 print("ready")

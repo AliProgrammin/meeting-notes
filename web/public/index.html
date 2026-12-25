@@ -2,25 +2,32 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Record a meeting and get the notes when it ends.">
   <title>Meeting Notes</title>
   <link rel="icon" href="/icon.png">
+  <link rel="preload" href="/fonts/hanken-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <a class="brand" href="#/"><img src="/icon.png" alt="" width="32" height="32"> Meeting Notes</a>
-    <span id="person"></span>
-  </header>
-  <div id="bar" hidden>
-    <span class="dot" aria-hidden="true"></span>
-    <strong id="clock">0:00</strong>
-    <span class="meter" id="meter-tab"><span>Meeting</span><i><b></b></i></span>
-    <span class="meter" id="meter-mic"><span>You</span><i><b></b></i></span>
-    <span id="hint" role="status"></span>
-    <button id="stop" class="danger">Stop and write notes</button>
-  </div>
-  <main id="page"></main>
+  <button id="skip" class="skip">Go to the content</button>
+  <aside id="side" aria-label="Meetings">
+    <div class="top">
+      <a class="brand" href="#/"><img src="/icon.png" alt="" width="28" height="28">Meeting Notes</a>
+      <button id="account" class="avatar" aria-haspopup="menu" aria-expanded="false" aria-label="Your account"></button>
+    </div>
+    <a id="new" class="new" href="#/"></a>
+    <a id="now" class="now" href="#/live" hidden></a>
+    <label class="search"><span class="hidden">Search your meetings</span><input id="search" type="search" dir="auto" placeholder="Search your meetings" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd></label>
+    <nav id="list" aria-label="Your meetings"></nav>
+  </aside>
+  <main id="page" tabindex="-1"></main>
+  <div id="waking" role="status" hidden><span class="spinner"></span> The website is starting. This takes some seconds.</div>
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <div id="said" class="hidden" role="status"></div>
+  <noscript>Meeting Notes needs JavaScript. Turn it on for this page.</noscript>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
