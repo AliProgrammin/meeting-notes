@@ -320,6 +320,15 @@ test('the title typed during a recording goes with its end, and an invisible tit
   assert.deepEqual([body.title, body.named], ['Budget', true]);
 });
 
+test('the name of the other person is found', async () => {
+  const t = await start();
+  const { id } = await record(t);
+  await transcribe(t, id);
+  await t.app.tick();
+  await t.call('PATCH', `/api/meetings/${id}`, { body: { others: 'Khalid Al Mansoori' } });
+  assert.equal((await t.call('GET', '/api/search?q=mansoori')).body.found.length, 1);
+});
+
 test('the kept sound of a cut recording is deleted after 7 days', async () => {
   const t = await start();
   for (const [id, days] of [['old', 8], ['new', 6]]) {

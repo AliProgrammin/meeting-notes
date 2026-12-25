@@ -1,5 +1,5 @@
 // The list of meetings, the start page and the page of one meeting. The recording itself is in room.js.
-import { $, action, announce, api, when, signedIn, askText, clock, dayName, dirOf, el, failed, hour, icon, inOrder, isArabic, length, menu, onPhone, stream, toast } from './ui.js';
+import { $, action, announce, api, closeToasts, when, signedIn, askText, clock, dayName, dirOf, el, failed, hour, icon, inOrder, isArabic, length, menu, onPhone, stream, toast } from './ui.js';
 import { canRecord, canRecordMeeting, sendLeft } from './capture.js';
 import { line, now, onChange, room, start, Wave } from './room.js';
 import { onPad, sendPads, typed, unsavedPad } from './pads.js';
@@ -54,7 +54,7 @@ async function load() {
   }
   noList = false;
   drawList();
-  for (const m of meetings) if (waited.has(m.id) && m.status === 'ready' && !location.hash.startsWith(`#/${m.id}`)) toast(`The notes are ready: ${short(m.title)}`, { action: 'Open', run: () => { location.hash = `#/${m.id}`; }, ms: 9000 });
+  for (const m of meetings) if (waited.has(m.id) && m.status === 'ready' && !location.hash.startsWith(`#/${m.id}`)) toast(`The notes are ready: ${short(m.title)}`, { action: 'Open', run: () => { location.hash = `#/${m.id}`; }, ms: 9000, of: `ready ${m.id}` });
 }
 const short = t => (t.length > 40 ? `${t.slice(0, 40)}...` : t);
 // A recording of another tab or device ends without a sign to this page.
@@ -167,7 +167,7 @@ function home() {
       el('ol', { class: 'steps' },
         el('li', {}, el('div', { class: 'pic pick', 'aria-hidden': 'true' }, el('i'), el('i', { class: 'on' }), el('i')), el('p', {}, el('b', {}, 'Pick the tab of the meeting.'), ' A tab gives the best sound.')),
         el('li', {}, el('div', { class: 'pic switch', 'aria-hidden': 'true' }, el('span', {}, 'Also share tab audio'), el('i')), el('p', {}, el('b', {}, 'Keep the tab audio on.'), ' Without it, only your voice is written.')),
-        el('li', {}, el('div', { class: 'pic share', 'aria-hidden': 'true' }, el('i'), el('b', {}, 'Share')), el('p', {}, el('b', {}, 'Click Share.'), ' No robot joins, and only the sound is saved.'))),
+        el('li', {}, el('div', { class: 'pic share', 'aria-hidden': 'true' }, el('i'), el('b', {}, 'Share')), el('p', {}, el('b', {}, 'Click Share.'), ' No robot joins, and no video is saved.'))),
       el('details', {}, el('summary', {}, 'You use the Teams or Zoom app?'),
         el('p', {}, 'The browser cannot hear another program on a Mac. Open the meeting link in Chrome, Edge or Brave and choose "Continue on this browser" or "Join from your browser".'),
         el('p', {}, 'On Windows you can also share the entire screen with "Also share system audio" on.'),
@@ -219,7 +219,7 @@ function download(name, text) {
 let ticking = Promise.resolve();
 function notesView(m, fresh) {
   const n = m.notes;
-  if (n?.empty) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'Nobody spoke in this recording'), el('p', {}, m.kind === 'online' ? 'If people did speak, the tab had no sound. Next time, keep "Also share tab audio" on.' : 'If people did speak, check the microphone of this computer.'));
+  if (n?.empty) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'Nobody spoke in this recording'), el('p', {}, m.kind === 'online' ? 'If people did speak, the tab had no sound. Next time, keep "Also share tab audio" on.' : 'If people did speak, check the microphone of this device.'));
   if (!n) return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'The notes were not written'), el('p', {}, 'Your transcript is safe. You can try again.'), el('button', { class: 'primary', onclick: action(() => again(m)) }, 'Write the notes'));
   const w = wordsFor(n), rtl = w === WORDS.ar;
   const part = (key, items) => items.length > 0 && el('section', { class: `part ${key}` }, el('h2', {}, w[key]), items);
@@ -265,7 +265,7 @@ function transcriptView(m) {
   const filter = el('input', { type: 'search', dir: 'auto', placeholder: 'Find in the transcript', 'aria-label': 'Find in the transcript', oninput: () => {
     const q = filter.value.trim();
     let n = 0;
-    [...box.children].forEach((p, i) => { const s = m.transcript[i], hit = !q || plain(s.text).includes(plain(q)); p.hidden = !hit; n += hit; p.querySelector('.said').replaceChildren(...(q ? pieces(s.text, [q]).map(([t, hit]) => (hit ? el('mark', {}, t) : t)) : inOrder(s.text))); });
+    [...box.children].forEach((p, i) => { const s = m.transcript[i], hit = !q || plain(`${m.names?.[s.who] ?? s.who}\n${s.text}`).includes(plain(q)); p.hidden = !hit; n += hit; p.querySelector('.said').replaceChildren(...(q ? pieces(s.text, [q]).map(([t, hit]) => (hit ? el('mark', {}, t) : t)) : inOrder(s.text))); });
     none.hidden = n > 0;
     box.classList.toggle('all', !q);
   } });
@@ -283,7 +283,7 @@ function transcriptView(m) {
 function padView(m) {
   const status = el('span', { class: 'quiet', role: 'status' });
   onPad(state => { status.textContent = state === 'Not saved' ? 'Not saved yet. Your text is safe in this browser and is sent again soon.' : state; });
-  const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Only you see this text. To use it in the notes, click the button below.', 'aria-label': 'Your own notes',
+  const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Only you see this text. To use it in the notes, click the button below.', 'aria-label': 'My notes',
     oninput: () => { m.pad = paper.textContent = pad.value; typed(m.id, m.pad); } });
   const paper = el('div', { class: 'pad-paper', dir: 'auto' }, m.pad);
   return el('div', {}, pad, paper, el('div', { class: 'tools' }, status, el('button', { onclick: action(async () => { await sendPads(); await again(m); }) }, icon('again', 16), 'Write the notes again with this')));
@@ -299,10 +299,11 @@ async function again(m, wish) {
   if (row) row.title = m.title;
   drawList();
   if (location.hash.startsWith(`#/${m.id}`)) { shown = m; if (location.hash === `#/${m.id}`) await show(true); else location.hash = `#/${m.id}`; }
-  if (!wish?.undo) toast('The new notes are ready', had ? { action: 'Undo', run: () => again(m, { undo: true }).catch(failed), ms: 9000 } : {});
+  if (!wish?.undo) toast('The new notes are ready', had ? { action: 'Undo', run: () => again(m, { undo: true }).catch(failed), ms: 9000, of: `again ${m.id}` } : {});
 }
 
 function remove(m) {
+  closeToasts(`again ${m.id}`);
   hiddenNow.add(m.id);
   shown = null;
   location.hash = '#/';
@@ -327,7 +328,7 @@ function more(e, m) {
 }
 
 // Questions about a meeting. They stay until the page is loaded again, and an answer goes on when the person looks elsewhere.
-const talks = new Map(); // meeting id -> { items, coming: the answer until now or null, draw, back }
+const talks = new Map(); // meeting id -> { items, coming: the answer until now or null, draw, stop }
 const IDEAS = ['What did I promise to do?', 'Write a follow-up email', 'What was not decided?'];
 function askBox(m) {
   if (!talks.has(m.id)) talks.set(m.id, { items: [], coming: null });
@@ -336,11 +337,17 @@ function askBox(m) {
   const input = el('textarea', { rows: 1, placeholder: 'Ask about this meeting', 'aria-label': 'Ask about this meeting', dir: 'auto', maxLength: 2000,
     oninput: () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 140)}px`; can(); },
     onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(input.value); } } });
-  const send = el('button', { class: 'round primary', 'aria-label': 'Ask', disabled: true, onclick: () => ask(input.value) }, icon('send', 18));
-  const can = () => { send.disabled = !input.value.trim() || talk.coming !== null; };
+  const send = el('button', { class: 'round primary', 'aria-label': 'Ask', disabled: true, onclick: () => (talk.coming === null ? ask(input.value) : talk.stop.abort()) }, icon('send', 18));
+  const can = () => {
+    const busy = talk.coming !== null, name = busy ? 'Stop the answer' : 'Ask';
+    send.disabled = !busy && !input.value.trim();
+    if (send.ariaLabel === name) return;
+    send.ariaLabel = send.title = name;
+    send.replaceChildren(icon(busy ? 'stop' : 'send', 18));
+  };
   const ideas = el('div', { class: 'ideas' }, IDEAS.map(t => el('button', { onclick: () => ask(t) }, t)));
   // On a phone the whole window scrolls, on a computer only the page.
-  const scroller = () => (page.scrollHeight > page.clientHeight + 1 ? page : document.scrollingElement);
+  const scroller = () => (getComputedStyle(page).overflowY === 'visible' ? document.scrollingElement : page);
   const toEnd = () => { const s = scroller(); s.scrollTop = s.scrollHeight; };
   /** Lines that begin with "- " are a list. */
   const rich = text => {
@@ -360,27 +367,33 @@ function askBox(m) {
     if (more && wait?.isConnected) { wait.replaceChildren(...rich(talk.coming)); wait.dir = dirOf(talk.coming); }
     else {
       wait = talk.coming === null ? null : bubble('assistant', talk.coming || el('span', { class: 'dots', role: 'img', 'aria-label': 'Thinking' }, el('i'), el('i'), el('i')));
-      log.replaceChildren(...talk.items.map(q => (q.role === 'user' ? bubble('user', q.content) : reply(q))), ...(wait ? [wait] : []));
+      log.replaceChildren(...talk.items.map(q => (q.role !== 'user' ? reply(q) : !q.failed ? bubble('user', q.content) : el('div', { class: 'unanswered' }, bubble('user', q.content),
+        el('button', { onclick: () => { if (talk.coming === null) { talk.items.splice(talk.items.indexOf(q), 1); ask(q.content, false); } } }, icon('again', 16), 'Ask again')))), ...(wait ? [wait] : []));
       ideas.hidden = talk.items.length > 0;
       can();
     }
     if (low && log.isConnected && talk.items.length) toEnd();
   };
-  talk.back = text => { if (!input.value) { input.value = text; can(); } };
-  async function ask(text) {
+  async function ask(text, typed = true) {
     text = text.trim();
     if (!text || talk.coming !== null) return;
-    input.value = ''; input.style.height = 'auto';
-    talk.items.push({ role: 'user', content: text });
+    if (typed) { input.value = ''; input.style.height = 'auto'; }
+    const question = { role: 'user', content: text };
+    talk.items.push(question);
     talk.coming = '';
+    talk.stop = new AbortController();
     talk.draw();
     if (!onPhone) input.focus({ preventScroll: true });
     toEnd();
     try {
-      const got = await stream(`/meetings/${m.id}/ask`, { questions: talk.items.slice(-9) }, t => { talk.coming = t; talk.draw(true); });
+      const got = await stream(`/meetings/${m.id}/ask`, { questions: talk.items.filter(q => !q.failed).slice(-9) }, t => { talk.coming = t; talk.draw(true); }, talk.stop.signal);
       talk.items.push({ role: 'assistant', content: got.trim() || 'No answer came. Ask again.' });
       announce(got);
-    } catch (e) { talk.items.pop(); talk.back(text); failed(e); }
+    } catch (e) {
+      // A stopped answer stays as far as it came.
+      if (talk.stop.signal.aborted && talk.coming) talk.items.push({ role: 'assistant', content: talk.coming });
+      else { question.failed = true; if (!talk.stop.signal.aborted) failed(e); }
+    }
     talk.coming = null;
     talk.draw();
   }
@@ -433,7 +446,7 @@ function stateView(m) {
   if (m.status === 'failed') return el('div', { class: 'nothing' }, icon('warn', 32), el('h2', {}, 'This recording has no text'), el('p', {}, m.error));
   if (m.status === 'recording' && m.live) return el('div', { class: 'nothing' }, icon('mic', 32), el('h2', {}, 'This meeting is being recorded'), el('p', {}, 'It runs in another tab or on another device. The notes come here when it ends.'), el('button', { onclick: () => show() }, 'Look again'));
   if (m.status === 'recording') {
-    return el('div', { class: 'nothing' }, icon('mic', 32), el('h2', {}, 'This recording was not finished'), el('p', {}, 'The tab was closed or lost its connection. The sound until then is saved.'),
+    return el('div', { class: 'nothing' }, icon('mic', 32), el('h2', {}, 'This recording was not finished'), el('p', {}, 'The tab was closed or lost its connection. The sound until then is saved. The notes come later without a click, or now with this button.'),
       el('button', { class: 'primary', onclick: action(async () => { await api('POST', `/meetings/${m.id}/finish`, {}); await load(); await show(); }) }, 'Write the notes from the saved part'));
   }
   return el('div', { class: 'writing' }, el('div', { class: 'writing-top' }, el('span', { class: 'spinner big' }), el('div', {}, el('h2', { id: 'step', role: 'status' }, 'Writing the last words'), el('p', { id: 'step-text' }, 'This takes some seconds.'))),
@@ -490,6 +503,7 @@ async function show(fresh = false) {
   };
   if (id === 'live' && !now) { location.replace('#/'); return; }
   document.title = 'Meeting Notes';
+  closeToasts(`ready ${id}`);
   if (id === 'live' || (id && id === now?.meeting.id)) return put(room(), true, 'Recording');
   if (!id) return put(now ? room() : home());
   try {
@@ -563,6 +577,9 @@ place();
 
 show();
 load().catch(() => {}); // the list tells it
+const stopped = sessionStorage.getItem('stopped');
+sessionStorage.removeItem('stopped');
+if (stopped) toast('The recording stopped when the page closed. The sound is saved, and the notes come in some minutes.', { action: 'Open', run: () => { location.hash = `#/${stopped}`; }, ms: 15_000, of: `ready ${stopped}` });
 signedIn.then(me => { person = me; $('account').textContent = me.email[0]; limit(); }, () => {});
 warm();
 

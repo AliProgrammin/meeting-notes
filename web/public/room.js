@@ -105,7 +105,7 @@ async function lock() { try { if (now) now.awake = await navigator.wakeLock?.req
 document.addEventListener('visibilitychange', () => { if (now && document.visibilityState === 'visible') lock(); });
 addEventListener('beforeunload', e => { if (now) e.preventDefault(); });
 // The tab really closes: the website then writes the notes by itself after some minutes.
-addEventListener('pagehide', () => { if (now) fetch(`/api/meetings/${now.meeting.id}/left`, { method: 'POST', headers: { 'X-App': 'meeting-notes' }, keepalive: true }).catch(() => {}); });
+addEventListener('pagehide', () => { if (now) { sessionStorage.setItem('stopped', now.meeting.id); fetch(`/api/meetings/${now.meeting.id}/left`, { method: 'POST', headers: { 'X-App': 'meeting-notes' }, keepalive: true }).catch(() => {}); } });
 
 /** The meeting tab closed, or the person stopped to share it. Most times the meeting is over. */
 function tabClosed() {
@@ -196,13 +196,14 @@ function beat() {
 
 function hintText(n) {
   if (n.r.signedOut) return ['Your sign-in ended. Open this website in a new tab, sign in, and keep this tab open. Nothing is lost.', 'warn'];
-  if (n.saving) return n.r.offline || n.cannotEnd ? ['No connection. The last sound waits on this computer. Keep this tab open.', 'warn'] : ['Saving the last seconds', 'busy'];
+  if (n.saving) return n.r.offline || n.cannotEnd ? ['No connection. The last sound waits on this device. Keep this tab open.', 'warn'] : ['Saving the last seconds', 'busy'];
   if (n.looking) return ['Your microphone went away. Looking for another one.', 'warn'];
   if (n.ended !== null || n.r.silent) return null;
   if (n.r.offline) return ['No connection. The recording goes on, and the text comes later. Keep this tab open.', 'warn'];
   if (n.r.paused) return ['Paused. Nothing is recorded.', ''];
   if (performance.now() - n.quiet > 25_000) return ['No sound from the meeting for some time. Is it the correct tab?', 'warn'];
   if (n.noMic) return ['Your microphone is off. Only the others are recorded.', 'warn'];
+  if (n.kind === 'online' && !n.r.streams.tab) return ['Only your microphone is recorded now.', 'warn'];
   if (n.r.muted) return ['You are muted in the recording. Your voice is not written.', ''];
   return null;
 }
@@ -343,7 +344,7 @@ export function room() {
     oninput: () => { n.title = title.value; },
     // When this fails, the title goes with the end of the recording.
     onchange: async () => { if (title.value.trim()) try { n.meeting = await api('PATCH', `/meetings/${n.meeting.id}`, { title: title.value }); changed(); } catch { /* later */ } } });
-  const pad = el('textarea', { value: n.pad, placeholder: 'Type what matters to you. The notes will cover it.', dir: 'auto', maxLength: 50_000, 'aria-label': 'Your own notes',
+  const pad = el('textarea', { value: n.pad, placeholder: 'Type what matters to you. The notes will cover it.', dir: 'auto', maxLength: 50_000, 'aria-label': 'My notes',
     oninput: () => { n.pad = pad.value; typed(n.meeting.id, n.pad); } });
   queueMicrotask(() => { state(); showLines(n, 0); text.scrollTop = text.scrollHeight; });
   return el('div', { class: 'room' }, el('h1', { class: 'hidden' }, 'Recording'),
@@ -351,7 +352,7 @@ export function room() {
     el('section', { class: 'stage live', 'aria-label': 'Recording' },
       el('div', { class: 'stage-top' }, el('span', { class: 'rec' }, el('i', { class: 'dot' }), el('span', { id: 'clock', role: 'timer' }, clock(n.r.seconds))), title),
       n.wave.canvas,
-      el('div', { class: 'legend' }, el('div', { class: 'voices' }, n.kind === 'online' && el('span', { class: 'others' }, 'Others'), el('span', { class: 'you' }, n.kind === 'online' ? 'You' : 'Speakers')), el('span', { id: 'hint', class: 'hint', role: 'status', hidden: true })),
+      el('div', { class: 'legend' }, el('div', { class: 'voices' }, n.kind === 'online' && el('span', { class: 'others' }, 'Others'), el('span', { class: 'you' }, n.kind === 'online' ? 'You' : 'Room')), el('span', { id: 'hint', class: 'hint', role: 'status', hidden: true })),
       el('div', { class: 'controls', 'data-controls': '' }),
       el('div', { id: 'over', role: 'alert', hidden: true })),
     el('div', { class: 'split' },

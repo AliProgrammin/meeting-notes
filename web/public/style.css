@@ -270,6 +270,8 @@ body:has(.composer) #toasts { bottom: 96px; }
 .bubble ul { margin: 4px 0; }
 .bubble li { position: relative; padding-inline-start: 20px; margin: 4px 0; }
 .bubble li::before { content: ""; position: absolute; inset-inline-start: 3px; top: .62em; width: 6px; height: 6px; border-radius: 2px; background: var(--edge); }
+.unanswered { display: grid; justify-items: end; gap: 6px; }
+.unanswered .bubble { opacity: .7; }
 .reply { display: flex; align-items: flex-start; gap: 6px; }
 .reply .bubble { flex: 1; min-width: 0; }
 .reply .round { opacity: .55; margin-top: -7px; }
@@ -278,7 +280,7 @@ body:has(.composer) #toasts { bottom: 96px; }
 .ideas button { font-size: 14px; font-weight: 500; min-height: 34px; padding: 6px 13px; border-radius: 18px; background: var(--paper); }
 .composer { position: sticky; bottom: 20px; box-shadow: 0 0 0 20px var(--paper), 0 -14px 24px 20px var(--paper); clip-path: inset(-60px -2px -40px); display: flex; align-items: flex-end; gap: 6px; padding: 6px; border: 1px solid var(--edge); border-radius: 27px; background: var(--raise); }
 .composer::after { content: ""; position: absolute; inset: 100% -3px auto; height: 26px; margin-top: 1px; background: var(--paper); }
-.meeting:has(.composer) { overflow: clip; overflow-clip-margin: 10px; }
+.meeting:has(.composer) { overflow: clip; }
 .composer:focus-within { border-color: var(--you); outline: 3px solid var(--you-wash); }
 .composer textarea { flex: 1; border: 0; outline: 0; background: none; padding: 8px 12px; min-height: 40px; max-height: 140px; }
 

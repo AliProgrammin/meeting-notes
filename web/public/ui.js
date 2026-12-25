@@ -88,7 +88,7 @@ export async function stream(path, body, onText, signal) {
 // ---------------------------------------------------------------- messages
 
 /** A short message at the bottom. With `action`, it has one button. Returns a function that closes it. */
-export function toast(text, { action, run, done, kind = '', ms = 4500, here = false } = {}) {
+export function toast(text, { action, run, done, kind = '', ms = 4500, here = false, of = '' } = {}) {
   let left = kind === 'error' ? Math.max(ms, 9000) : ms, over = false;
   const close = used => {
     if (over) return;
@@ -108,10 +108,12 @@ export function toast(text, { action, run, done, kind = '', ms = 4500, here = fa
   for (const o of old) if (o.dataset.text === text || (kind !== 'error' && o.classList.contains('error'))) o.close();
   if (old.length > 2) old[0].close();
   t.dataset.text = text;
+  t.dataset.of = of;
   $('toasts').append(t);
   const timer = setInterval(() => { if (!t.matches(':hover') && !t.querySelector(':focus-visible') && (left -= 250) <= 0) close(); }, 250);
   return close;
 }
+export const closeToasts = of => { for (const t of $('toasts').children) if (t.dataset.of === of) t.close(); };
 /** Tell something to a screen reader only. */
 export const announce = text => { $('said').textContent = ''; setTimeout(() => { $('said').textContent = text; }, 50); };
 export const failed = e => { if (e?.name !== 'AbortError') toast(e?.message ?? 'Something went wrong. Try again.', { kind: 'error' }); };

@@ -72,7 +72,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     const day = new Date().toISOString().slice(0, 10);
     if (today.day !== day) today = { day, calls: new Map() };
     const n = (today.calls.get(user) ?? 0) + 1;
-    if (n > MAX_QUESTIONS) throw new HttpError(429, 'That is enough for today. Ask again tomorrow.');
+    if (n > MAX_QUESTIONS) throw new HttpError(429, 'You used all questions and new notes for today. Try again tomorrow.');
     today.calls.set(user, n);
   }
 
@@ -115,7 +115,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     const name = cleanTitle(title);
     const m = {
       id: randomUUID(), title: name || 'New meeting', named: !!name, createdAt: new Date().toISOString(), status: 'recording',
-      ...(kind === 'room' ? { kind, names: { You: 'Speakers' } } : { kind: 'online' }), language: isLanguage(language) ? language : 'auto',
+      ...(kind === 'room' ? { kind, names: { You: 'Room' } } : { kind: 'online' }), language: isLanguage(language) ? language : 'auto',
     };
     await save(user, m);
     await store.putJson(`pending/${user}/${m.id}`, { at: Date.now() });
@@ -288,7 +288,7 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     if (!wanted.length) return { found: [] };
     const found = await Promise.all((await allMeetings(user)).map(async m => {
       const [n, t, p] = await Promise.all(['notes', 'transcript', 'pad'].map(f => store.getJson(`${base(user, m.id)}/${f}.json`)));
-      const parts = [m.title, ...(n?.summary ?? []), ...(n?.decisions ?? []), ...(n?.tasks ?? []).map(x => [x.task, x.owner, x.due].filter(Boolean).join(', ')), ...(n?.questions ?? []), p?.text ?? '', ...(t?.segments ?? []).map(s => s.text)];
+      const parts = [m.title, m.names?.Others ?? '', ...(n?.summary ?? []), ...(n?.decisions ?? []), ...(n?.tasks ?? []).map(x => [x.task, x.owner, x.due].filter(Boolean).join(', ')), ...(n?.questions ?? []), p?.text ?? '', ...(t?.segments ?? []).map(s => s.text)];
       const whole = plain(parts.join('\n'));
       if (!wanted.every(w => whole.includes(w))) return null;
       const where = parts.slice(1).findIndex(x => wanted.some(w => plain(x).includes(w))) + 1, place = where ? parts[where] : '';
@@ -311,7 +311,8 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     try { next = await pieces.next(); } catch (e) { log.error('question failed', m.id, e.message); throw new HttpError(502, 'The answer did not come. Try again.'); }
     res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/plain; charset=utf-8', 'X-Accel-Buffering': 'no' });
     try {
-      for (; !next.done; next = await pieces.next()) res.write(next.value);
+      for (; !next.done && !res.destroyed; next = await pieces.next()) res.write(next.value);
+      await pieces.return?.(); // the person stopped it
       res.end();
     } catch (e) { log.error('question failed', m.id, e.message); res.destroy(); }
   }
