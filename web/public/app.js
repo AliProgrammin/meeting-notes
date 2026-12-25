@@ -20,9 +20,16 @@ function el(tag, props = {}, ...children) {
 
 async function api(method, path, body) {
   let r;
-  try {
-    r = await fetch(`/api${path}`, { method, headers: { 'X-App': 'meeting-notes', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual' });
-  } catch { throw new Error('No connection. Check your internet and try again.'); }
+  for (let tries = 0; ; tries++) {
+    try {
+      r = await fetch(`/api${path}`, { method, headers: { 'X-App': 'meeting-notes', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual' });
+    } catch { throw new Error('No connection. Check your internet and try again.'); }
+    // The host can stop the website after some time with no visit. The first request starts it and gets a 503.
+    if (r.status !== 503 || tries === 30) break;
+    if (!tries) message('The website is starting. One moment...', 'info');
+    await new Promise(done => setTimeout(done, 3000));
+  }
+  document.querySelector('.message.info')?.remove();
   if (r.type === 'opaqueredirect' || r.status === 401) throw new Error('Your sign-in ended. Open this page again in a new tab and sign in.');
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error ?? 'Something went wrong. Try again.');
