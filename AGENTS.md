@@ -1,5 +1,59 @@
 # Agent Guide for Meeting Notes
 
+**Does your user want to use the app? Follow [Install the app for a person](#install-the-app-for-a-person) and ignore the rest.**
+The other sections are for work on the code.
+
+## Install the app for a person
+
+You need no clone and no build. The scripts look at the computer, select the models that fit it, install the published app and download the models. They check each download. You can run them again: they keep what is there and continue a stopped download.
+
+1. Ask one question: do the meetings have Arabic in them? If yes, add `--language ar` (Windows: `-Language ar`) to both commands below.
+2. Download the script, and look at the computer. This changes nothing.
+
+   Mac or Linux:
+
+   ```sh
+   curl -fsSL -o /tmp/meeting-notes-install.sh https://raw.githubusercontent.com/AliProgrammin/meeting-notes/main/install/install.sh
+   bash /tmp/meeting-notes-install.sh --check
+   ```
+
+   Windows, in PowerShell as the normal user (not as administrator):
+
+   ```powershell
+   Invoke-WebRequest https://raw.githubusercontent.com/AliProgrammin/meeting-notes/main/install/install.ps1 -OutFile "$env:TEMP\meeting-notes-install.ps1" -UseBasicParsing
+   powershell -ExecutionPolicy Bypass -File "$env:TEMP\meeting-notes-install.ps1" -Check
+   ```
+
+3. Tell the person the result: the models and the size of the download. If the script says `STOP`, give the reason and do not work around it. The [website](README.md#website) is the other way.
+4. Run the same command without `--check` (Windows: `-Check`). It downloads 2 to 4 GB, so give it time or run it in the background. On Ubuntu and Debian, `sudo` can ask for the password of the person. Without `sudo` rights, the script takes the AppImage.
+5. Open the app: `open -a "Meeting Notes"` on a Mac, **Meeting Notes** in the Start menu on Windows, or `meeting-notes` on Linux.
+6. The person does this part, because the computer asks for permission: finish the welcome steps and allow the microphone. On a Mac, also allow system audio. Do not click permission windows for them.
+7. For Arabic: in **Settings > Transcription**, select **Local Whisper** and then the model that the script named.
+8. Check it together: record 20 seconds while a video plays, stop, and look for the text. Tell the person to get the consent of the others before each recording.
+
+### What the scripts select
+
+| Computer | Summary model | Speech model | Speech model for Arabic |
+| --- | --- | --- | --- |
+| 7 to 13 GB of memory | Qwen3.5 2B (1.3 GB) | Parakeet v3 (0.7 GB) | also Whisper small (0.2 GB) |
+| 14 GB or more | Qwen3.5 4B (2.7 GB) | Parakeet v3 (0.7 GB) | also Whisper small (0.2 GB) |
+| 14 GB or more, and an Apple, NVIDIA, Radeon RX or Intel Arc graphics chip | Qwen3.5 4B (2.7 GB) | Parakeet v3 (0.7 GB) | also Whisper large turbo (0.6 GB) |
+
+The script also says when the computer is busy at this moment. If it is always busy or has little free memory, the summary is slow: use the website, or select a smaller model in **Settings > Summary**.
+
+### If it fails
+
+| You see | Do this |
+| --- | --- |
+| `STOP: This Mac has an Intel chip`, an ARM or old processor, or less than 7 GB of memory | The app cannot run here. Use the website. |
+| `The app is not at ...` on Windows, or Windows blocks the app | A security program removed or blocked it, because the app has no paid certificate. Ask the IT team. Do not turn off the protection. |
+| macOS says that it cannot check the app (only after a download with the browser) | **System Settings > Privacy & Security > Open Anyway** |
+| The AppImage does not start and names `libfuse` | Start it with `--appimage-extract-and-run`, or install `libfuse2` |
+
+To remove the app: Windows **Settings > Apps**; Mac: move it to the Trash; Linux: `sudo apt remove meeting-notes`, or delete `~/.local/bin/meeting-notes`. The meetings stay in the data folder. Delete that folder only if the person asks for it.
+
+# Work on the code
+
 These instructions apply to AI coding agents working in this repository.
 
 ## Project Overview
@@ -8,7 +62,7 @@ These instructions apply to AI coding agents working in this repository.
 - The supported app lives in `frontend/`: Next.js/React provides the UI, and the Rust/Tauri core handles native behavior, audio, persistence, transcription, and summary orchestration.
 - Local transcription uses Whisper or Parakeet. Summaries use the configured local or cloud provider; do not assume every provider runs locally.
 - Frontend code invokes Tauri commands; Rust emits events that update frontend state. Preserve existing command contracts, event payloads, and state ownership.
-- `backend/` is an unsupported legacy archive, not a runtime dependency or a place to add new application behavior. Its FastAPI/CORS behavior is not a supported production API.
+- The website in `web/` is a separate, small program for people who cannot install the app. It shares no code with the app. See [Website](#website).
 
 See [architecture and audio pipeline](docs/architecture.md), including [frontend/native communication](docs/architecture.md#frontend-and-native-communication) and [model management](docs/architecture.md#transcription-and-model-management).
 
@@ -62,6 +116,24 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 | Summary providers and orchestration | [summary/](frontend/src-tauri/src/summary/) |
 | Recording UI and shared frontend state | [page.tsx](frontend/src/app/page.tsx), [SidebarProvider.tsx](frontend/src/components/Sidebar/SidebarProvider.tsx), [RecordingStateContext.tsx](frontend/src/contexts/RecordingStateContext.tsx) |
 
+## Website
+
+`web/` is one Node 22 server without a database and one page without a build step. It keeps everything in one S3 bucket.
+
+| Part | File |
+| --- | --- |
+| Server, access rules, monthly limit of hours | [server.mjs](web/server.mjs) |
+| Files in S3, or in a folder for development | [store.mjs](web/store.mjs) |
+| Summary through an OpenAI-compatible gateway | [notes.mjs](web/notes.mjs) |
+| Recording of the meeting tab and the microphone | [public/capture.js](web/public/capture.js) |
+| Speech to text on a server that starts for a meeting and then deletes itself | [worker/worker.py](web/worker/worker.py) |
+| Setup of the speech servers | [worker/setup.sh](web/worker/setup.sh), [worker/deploy.py](web/worker/deploy.py) |
+
+- Run it: `npm ci && DATA_DIR=/tmp/meetings DEV_USER=me@example.com node server.mjs` in `web/`. Test it: `npm test`.
+- It has no sign-in of its own. It believes the `X-Gate-User` header, so it must stay behind a proxy that sets this header and removes it from the request of the visitor.
+- Keep the two tracks separate: `mic` is "You" and `tab` is "Others".
+- This repository is public. Put no account number, bucket name, internal address or key in it.
+
 ## Verification and Privacy
 
 - Exercise the changed path in the Tauri app when application behavior changes. Check relevant platform permissions, devices, and models for native/audio work.
@@ -72,6 +144,5 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 ## Issues, PRs, and Authorization
 
-- When preparing an issue or PR, read and follow [CONTRIBUTING.md](CONTRIBUTING.md) for duplicate searches, coordination with existing work, branch targets, review expectations, and submission requirements. Local-only edits and investigations do not require a GitHub duplicate search.
 - Do not commit, push, create issues or PRs, or post comments without explicit user authorization for that action. Permission to edit locally is not permission to publish.
 - Before requesting publication authorization, provide related issue/PR links, a concise change explanation, verification results, and known limitations.

@@ -1,5 +1,6 @@
 # Makes the Windows installer. Run as administrator on a clean Windows x64 machine (16 GB memory or more),
 # from the root of the repository, in a short path such as C:\src. The installer goes to dist\.
+# Do not run it as the SYSTEM account: the installer program (NSIS) then fails with error 0x2.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 Set-Location (Join-Path $PSScriptRoot "..\..")
