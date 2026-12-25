@@ -53,7 +53,7 @@ async function json(req, limit = 20_000) {
   return o;
 }
 const month = () => new Date().toISOString().slice(0, 7);
-const cleanTitle = v => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+const cleanTitle = v => { const t = String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, 120); return /[^\p{C}\p{Z}]/u.test(t) ? t : ''; };
 
 export function createApp({ store, notes = writeNotes, ask = answer, maxHours = Number(process.env.MAX_HOURS_PER_MONTH ?? 240), devUser = process.env.DEV_USER, log = console }) {
   const base = (user, id) => `meetings/${user}/${id}`;
@@ -153,11 +153,12 @@ export function createApp({ store, notes = writeNotes, ask = answer, maxHours = 
     sounded.delete(id);
   }
 
-  const finish = (user, id, { seconds, pad, here } = {}) => alone(id, async () => {
+  const finish = (user, id, { seconds, title, pad, here } = {}) => alone(id, async () => {
     const m = await meeting(user, id);
     if (typeof pad === 'string') await store.putJson(`${base(user, id)}/pad.json`, { text: pad.slice(0, MAX_PAD) });
     if (m.status !== 'recording') return m;
     if (!here) notLive(m);
+    if (cleanTitle(title)) Object.assign(m, { title: cleanTitle(title), named: true });
     const pieces = await store.keys(`${sound(user, id)}/`);
     if (!pieces.length) throw new HttpError(409, 'This recording has no sound.');
     const perPart = Object.values(Object.groupBy(pieces, k => k.split('/').at(-2))).map(k => k.length);

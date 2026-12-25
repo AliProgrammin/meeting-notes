@@ -311,6 +311,15 @@ test('sound that comes after the notes of a cut recording opens the meeting agai
   assert.equal((await t.call('POST', `/api/meetings/${m.id}/finish`, { body: {} })).body.status, 'transcribing');
 });
 
+test('the title typed during a recording goes with its end, and an invisible title is no title', async () => {
+  const t = await start();
+  const { body: m } = await t.call('POST', '/api/meetings', { body: { title: '\u200b' } });
+  assert.equal(m.title, 'New meeting');
+  await t.call('PUT', `/api/meetings/${m.id}/audio/mic-0/0`, { body: sound });
+  const { body } = await t.call('POST', `/api/meetings/${m.id}/finish`, { body: { seconds: 5, title: 'Budget', here: true } });
+  assert.deepEqual([body.title, body.named], ['Budget', true]);
+});
+
 test('the kept sound of a cut recording is deleted after 7 days', async () => {
   const t = await start();
   for (const [id, days] of [['old', 8], ['new', 6]]) {

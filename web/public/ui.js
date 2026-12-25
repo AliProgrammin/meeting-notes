@@ -42,15 +42,16 @@ const SIGNED_OUT = 'Your sign-in ended. Reload this page and sign in again.';
 export const me = { email: '' };
 export const headersFor = email => ({ 'X-App': 'meeting-notes', ...(email && { 'X-For': encodeURIComponent(email) }) });
 
-async function request(method, path, body, { owner = me.email, ...options } = {}) {
+async function request(method, path, body, { owner = me.email, signal, ms = 25_000, ...options } = {}) {
   let r;
   for (let tries = 0; ; tries++) {
+    const slow = new AbortController(), timer = setTimeout(() => slow.abort(), ms); // until the answer begins
     try {
-      r = await fetch(`/api${path}`, { method, headers: { ...headersFor(owner), 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual', ...options });
+      r = await fetch(`/api${path}`, { method, headers: { ...headersFor(owner), 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), redirect: 'manual', ...options, signal: AbortSignal.any([slow.signal, ...(signal ? [signal] : [])]) });
     } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      throw new ApiError('No connection. Check your internet and try again.', 0);
-    }
+      if (signal?.aborted) throw e;
+      throw new ApiError(slow.signal.aborted ? 'The website does not answer. Try again in a minute.' : 'No connection. Check your internet and try again.', 0);
+    } finally { clearTimeout(timer); }
     // The host can stop the website after some time with no visit. The first request starts it and gets a 503.
     if (r.status !== 503 || tries === 40 || options.keepalive) break;
     if (!tries) $('waking').hidden = false;
@@ -61,12 +62,20 @@ async function request(method, path, body, { owner = me.email, ...options } = {}
   if (!r.ok) throw new ApiError((await r.json().catch(() => ({}))).error ?? 'Something went wrong. Try again.', r.status);
   return r;
 }
-export const api = async (method, path, body, options) => (await request(method, path, body, options)).json();
-export const signedIn = api('GET', '/me').then(got => Object.assign(me, got));
+export const api = async (method, path, body, options) => {
+  const r = await request(method, path, body, options);
+  try { return await r.json(); } catch { throw new ApiError('The website gave a wrong answer. Try again.', 502); }
+};
+export const signedIn = (async () => {
+  for (;;) {
+    try { return Object.assign(me, await api('GET', '/me')); } catch (e) { if (e.status === 401) throw e; }
+    await new Promise(done => setTimeout(done, 3000));
+  }
+})();
 signedIn.catch(() => {});
 /** Call `onText` with the whole answer each time that more of it is there. */
 export async function stream(path, body, onText, signal) {
-  const reader = (await request('POST', path, body, { signal })).body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = (await request('POST', path, body, { signal, ms: 90_000 })).body.pipeThrough(new TextDecoderStream()).getReader();
   let text = '';
   for (;;) {
     let part;
@@ -79,7 +88,7 @@ export async function stream(path, body, onText, signal) {
 // ---------------------------------------------------------------- messages
 
 /** A short message at the bottom. With `action`, it has one button. Returns a function that closes it. */
-export function toast(text, { action, run, done, kind = '', ms = 4500 } = {}) {
+export function toast(text, { action, run, done, kind = '', ms = 4500, here = false } = {}) {
   let left = kind === 'error' ? Math.max(ms, 9000) : ms, over = false;
   const close = used => {
     if (over) return;
@@ -93,6 +102,7 @@ export function toast(text, { action, run, done, kind = '', ms = 4500 } = {}) {
     action && el('button', { 'data-action': '', onclick: () => { close(true); run(); } }, action),
     kind === 'error' && el('button', { class: 'round', 'aria-label': 'Close', onclick: () => close() }, icon('close', 16)));
   t.close = close;
+  if (here) addEventListener('hashchange', () => close(), { once: true });
   // One message says a thing one time, and good news removes an old error.
   const old = [...$('toasts').children].filter(o => !o.classList.contains('leaving'));
   for (const o of old) if (o.dataset.text === text || (kind !== 'error' && o.classList.contains('error'))) o.close();
@@ -163,7 +173,7 @@ export function askText({ title, text, value = '', label, button }) {
 // ---------------------------------------------------------------- words
 
 export const clock = s => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
-export const length = s => (s < 60 ? `${Math.max(1, Math.round(s))} sec` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
+export const length = s => { const m = Math.round(s / 60); return s < 59.5 ? `${Math.max(1, Math.round(s))} sec` : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
 export const hour = t => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 /** The time of the last days, and the date of older meetings. */
 export const when = t => ((midnight(Date.now()) - midnight(t)) / 86_400_000 < 6.5 ? hour(t) : new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short' }));

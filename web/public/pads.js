@@ -3,7 +3,7 @@ import { api, me, signedIn } from './ui.js';
 
 const NAME = 'pad ';
 const read = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
-const unsaved = new Map(Object.keys(localStorage).filter(k => k.startsWith(NAME)).map(k => [k.slice(NAME.length), read(k)]).filter(([, p]) => p?.owner));
+const unsaved = new Map(Object.keys(localStorage).filter(k => k.startsWith(NAME)).map(k => [k.slice(NAME.length), read(k)]).filter(([, p]) => p));
 let timer = null, tell = () => {};
 
 const mine = () => [...unsaved].filter(([, p]) => p.owner === me.email);
@@ -36,4 +36,8 @@ export async function sendPads({ keepalive = false } = {}) {
 addEventListener('online', () => sendPads());
 addEventListener('pagehide', () => sendPads({ keepalive: true }));
 document.addEventListener('visibilitychange', () => { if (document.hidden && mine().length) sendPads({ keepalive: true }); });
-signedIn.then(() => { if (mine().length) sendPads(); }, () => {});
+signedIn.then(async () => {
+  // Typed before the page knew the person. Only the owner of a meeting can open it.
+  for (const [id, pad] of unsaved) if (!pad.owner) try { await api('GET', `/meetings/${id}`); typed(id, unsaved.get(id).text); } catch { /* not theirs */ }
+  if (mine().length) sendPads();
+}, () => {});

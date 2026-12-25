@@ -20,6 +20,9 @@ const visible = () => (meetings ?? []).filter(m => !hiddenNow.has(m.id) && m.id 
 let found = null; // the result of a search: Map of id -> text
 function drawList() {
   const list = $('list'), focused = list.contains(document.activeElement) && document.activeElement.getAttribute('href');
+  const trouble = (text, run) => list.replaceChildren(el('div', { class: 'empty', role: 'status' }, el('p', {}, text), el('button', { onclick: action(run) }, 'Try again')));
+  if (!meetings && noList) return trouble('Your meetings did not load.', load);
+  if (searchFailed) return trouble('The search did not work.', searchNow);
   if (!meetings) return list.replaceChildren(...[1, 2, 3, 4].map(() => el('div', { class: 'row-ghost' }, el('i'), el('i'))));
   const rows = visible().filter(m => !found || found.has(m.id));
   const open = location.hash.slice(2).split('/')[0];
@@ -28,7 +31,7 @@ function drawList() {
   for (const m of rows) {
     const d = dayName(m.createdAt);
     if (d !== day) out.push(el('h2', {}, day = d));
-    out.push(el('a', { class: 'item', href: `#/${m.id}${found?.get(m.id)?.tab ? `/${found.get(m.id).tab}` : ''}`, 'aria-current': m.id === open ? 'page' : null },
+    out.push(el('a', { class: 'item', href: `#/${m.id}${found?.get(m.id)?.tab ? `/${found.get(m.id).tab}` : ''}`, 'aria-current': m.id === open ? 'page' : null, onclick: e => { if (location.hash === e.currentTarget.getAttribute('href')) show(); } },
       el('span', { class: 'name', dir: dirOf(m.title), lang: isArabic(m.title) ? 'ar' : null }, m.title),
       el('span', { class: 'about' }, m.status === 'transcribing' ? [el('span', { class: 'spinner' }), 'Writing the notes']
         : m.status === 'recording' ? (m.live ? [el('i', { class: 'dot' }), 'Recording in another tab'] : [`${when(m.createdAt)},`, el('span', { class: 'open' }, 'not finished')]) : m.status === 'failed' ? [`${when(m.createdAt)},`, el('span', { class: 'open' }, 'no text')]
@@ -42,9 +45,14 @@ function drawList() {
 /** The text with the searched words marked. */
 const mark = (text, query) => pieces(text, query.trim().split(/\s+/).filter(w => w.length > 1)).map(([t, hit]) => (hit ? el('mark', {}, t) : t));
 
+let noList = false, reload = null, searchFailed = false;
 async function load() {
   const waited = new Set((meetings ?? []).filter(m => m.status === 'transcribing').map(m => m.id));
-  meetings = (await api('GET', '/meetings')).meetings;
+  try { meetings = (await api('GET', '/meetings')).meetings; } catch (e) {
+    if (!meetings) { noList = true; clearTimeout(reload); reload = setTimeout(() => load().catch(() => {}), 6000); drawList(); }
+    throw e;
+  }
+  noList = false;
   drawList();
   for (const m of meetings) if (waited.has(m.id) && m.status === 'ready' && !location.hash.startsWith(`#/${m.id}`)) toast(`The notes are ready: ${short(m.title)}`, { action: 'Open', run: () => { location.hash = `#/${m.id}`; }, ms: 9000 });
 }
@@ -62,8 +70,10 @@ let searching = null;
 async function searchNow() {
   clearTimeout(searching);
   const q = $('search').value.trim();
+  searchFailed = false;
   if (!q) { found = null; return drawList(); }
-  const r = await api('GET', `/search?q=${encodeURIComponent(q)}`);
+  let r;
+  try { r = await api('GET', `/search?q=${encodeURIComponent(q)}`); } catch (e) { if ($('search').value.trim() === q) { searchFailed = true; drawList(); } throw e; }
   if ($('search').value.trim() !== q) return;
   found = new Map(r.found.map(f => [f.id, f]));
   drawList();
@@ -206,6 +216,7 @@ function download(name, text) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+let ticking = Promise.resolve();
 function notesView(m, fresh) {
   const n = m.notes;
   if (n?.empty) return el('div', { class: 'nothing' }, icon('off', 32), el('h2', {}, 'Nobody spoke in this recording'), el('p', {}, m.kind === 'online' ? 'If people did speak, the tab had no sound. Next time, keep "Also share tab audio" on.' : 'If people did speak, check the microphone of this computer.'));
@@ -217,7 +228,7 @@ function notesView(m, fresh) {
     el('input', { type: 'checkbox', checked: m.ticks.includes(i), onchange: async e => {
       const box = e.target;
       m.ticks = box.checked ? [...m.ticks, i] : m.ticks.filter(x => x !== i);
-      try { await api('PUT', `/meetings/${m.id}/ticks`, { done: m.ticks }); } catch (x) { box.checked = !box.checked; m.ticks = box.checked ? [...m.ticks, i] : m.ticks.filter(y => y !== i); failed(x); }
+      try { await (ticking = ticking.catch(() => {}).then(() => api('PUT', `/meetings/${m.id}/ticks`, { done: m.ticks }))); } catch (x) { box.checked = !box.checked; m.ticks = box.checked ? [...m.ticks, i] : m.ticks.filter(y => y !== i); failed(x); }
     } }),
     el('span', { class: 'what', dir: dirOf(t.task) }, inOrder(t.task)), (t.owner || t.due) && el('span', { class: 'chips' }, t.owner && el('span', { class: `chip ${isMe(t.owner) ? 'you' : ''}`, dir: 'auto' }, isMe(t.owner) ? w.you : t.owner), t.due && el('span', { class: 'chip due', dir: 'auto' }, t.due)))));
   return el('article', { class: `notes ${fresh ? 'fresh' : ''}`, dir: rtl ? 'rtl' : 'ltr', lang: rtl ? 'ar' : null },
@@ -247,7 +258,7 @@ function transcriptView(m) {
     if (others === null) return;
     Object.assign(m, { names: undefined }, await api('PATCH', `/meetings/${m.id}`, { others }));
     await show();
-    if (m.notes?.summary && others) toast('Saved. Write the notes again with this name?', { action: 'Write again', run: () => again(m).catch(failed), ms: 9000 });
+    if (m.notes?.summary && others) toast('Saved. Write the notes again with this name?', { action: 'Write again', run: () => again(m).catch(failed), ms: 9000, here: true });
   });
   const others = m.transcript.some(s => s.who === 'Others');
   const box = el('div', { class: 'lines still all' }, m.transcript.map((s, i) => line(s, m.names, m.transcript[i - 1])));
@@ -271,17 +282,18 @@ function transcriptView(m) {
 
 function padView(m) {
   const status = el('span', { class: 'quiet', role: 'status' });
-  onPad(state => { status.textContent = state === 'Not saved' ? 'No connection. Your text is safe in this browser and is sent later.' : state; });
+  onPad(state => { status.textContent = state === 'Not saved' ? 'Not saved yet. Your text is safe in this browser and is sent again soon.' : state; });
   const pad = el('textarea', { class: 'pad', value: m.pad, dir: 'auto', maxLength: 50_000, placeholder: 'Only you see this text. To use it in the notes, click the button below.', 'aria-label': 'Your own notes',
-    oninput: () => { m.pad = pad.value; typed(m.id, m.pad); } });
-  return el('div', {}, pad, el('div', { class: 'tools' }, status, el('button', { onclick: action(async () => { await sendPads(); await again(m); }) }, icon('again', 16), 'Write the notes again with this')));
+    oninput: () => { m.pad = paper.textContent = pad.value; typed(m.id, m.pad); } });
+  const paper = el('div', { class: 'pad-paper', dir: 'auto' }, m.pad);
+  return el('div', {}, pad, paper, el('div', { class: 'tools' }, status, el('button', { onclick: action(async () => { await sendPads(); await again(m); }) }, icon('again', 16), 'Write the notes again with this')));
 }
 
 async function again(m, wish) {
   const close = toast(wish?.undo ? 'Bringing the old notes back' : 'Writing the notes again', { ms: 90_000 }), had = !!m.notes?.summary, old = page.querySelector('.notes');
   old?.classList.add('busy');
   let got;
-  try { got = await api('POST', `/meetings/${m.id}/notes`, wish ?? {}); } finally { close(); old?.classList.remove('busy'); }
+  try { got = await api('POST', `/meetings/${m.id}/notes`, wish ?? {}, { ms: 200_000 }); } finally { close(); old?.classList.remove('busy'); }
   Object.assign(m, { notesError: undefined }, got);
   const row = meetings?.find(x => x.id === m.id);
   if (row) row.title = m.title;
@@ -382,16 +394,17 @@ let shown = null; // the meeting that is on the page
 function meetingView(m, tab, fresh) {
   const title = el('textarea', { class: 'title', rows: 1, value: m.title, maxLength: 120, dir: 'auto', 'aria-label': 'Title of the meeting', spellcheck: false,
     oninput: () => fit(), onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); title.blur(); } if (e.key === 'Escape') { title.value = m.title; title.blur(); } },
-    onchange: action(async () => {
+    onchange: () => rename() });
+  const rename = action(async () => {
       if (!title.value.trim()) { title.value = m.title; return; }
       let got;
-      try { got = await api('PATCH', `/meetings/${m.id}`, { title: title.value }); } catch (e) { title.value = m.title; fit(); throw e; }
+      try { got = await api('PATCH', `/meetings/${m.id}`, { title: title.value }); } catch (e) { return toast(`The title is not saved. ${e.message}`, { kind: 'error', action: 'Try again', run: rename, here: true }); }
       m.title = title.value = got.title; m.named = true;
       const row = meetings?.find(x => x.id === m.id);
       if (row) row.title = got.title;
       document.title = `${got.title} - Meeting Notes`;
       drawList(); fit();
-    }) });
+    });
   const fit = () => { title.style.height = 'auto'; title.style.height = `${title.scrollHeight}px`; };
   requestAnimationFrame(fit);
   const ready = m.status === 'ready';
@@ -542,8 +555,14 @@ document.addEventListener('visibilitychange', () => {
   if (Date.now() - away > 60_000 && !now) { speech = false; warm(); load().catch(() => {}); }
 });
 
+// On a phone, the list stands below the page.
+const narrow = matchMedia('(max-width: 820px), (max-height: 500px) and (pointer: coarse)'), searchBox = $('search').closest('.search');
+const place = () => (narrow.matches ? $('below') : $('side')).append(searchBox, $('list'));
+narrow.addEventListener('change', place);
+place();
+
 show();
-load().catch(failed);
+load().catch(() => {}); // the list tells it
 signedIn.then(me => { person = me; $('account').textContent = me.email[0]; limit(); }, () => {});
 warm();
 

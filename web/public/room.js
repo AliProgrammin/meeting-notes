@@ -1,5 +1,5 @@
 // The recording: start, the live room with the waves and the text, the small window, and the end.
-import { $, action, api, clock, dirOf, el, failed, icon, inOrder, isArabic, onPhone, signedIn, toast } from './ui.js';
+import { $, action, api, clock, dirOf, el, failed, icon, inOrder, isArabic, me, onPhone, signedIn, toast } from './ui.js';
 import { sendPads, typed } from './pads.js';
 import { NoSound, openMeeting, openMic, Recording } from './capture.js';
 
@@ -62,7 +62,8 @@ export async function start({ kind, title, language }) {
 }
 let starting = false;
 async function begin({ kind, title, language }) {
-  await signedIn.catch(() => {});
+  await Promise.race([signedIn, new Promise(done => setTimeout(done, 3000))]);
+  if (!me.email) throw new Error('The website does not answer. Check your internet and try again.');
   let tab = null, mic = null;
   if (kind === 'online') tab = await shareTab();
   try { mic = await openMic(); } catch {
@@ -143,6 +144,7 @@ export async function finish() {
   n.ended = null;
   n.saving = true;
   state();
+  n.slow = setTimeout(() => { n.cannotEnd = true; hint(); }, 9000);
   const seconds = await n.r.stop();
   if (n.r.gone) return;
   clearTimeout(n.reader);
@@ -150,7 +152,7 @@ export async function finish() {
   let error = null;
   for (;;) {
     // The typed notes go with it, so the summary has them for sure.
-    try { await api('POST', `/meetings/${n.meeting.id}/finish`, { seconds, pad: n.pad || undefined, here: true }); break; } catch (e) {
+    try { await api('POST', `/meetings/${n.meeting.id}/finish`, { seconds, title: n.title, pad: n.pad || undefined, here: true }); break; } catch (e) {
       n.r.signedOut = e.status === 401;
       if (e.status && e.status !== 401 && e.status < 500) { error = e; break; }
       n.cannotEnd = true;
@@ -161,6 +163,7 @@ export async function finish() {
   if (error) throw error;
 }
 function close(n) {
+  clearTimeout(n.slow);
   clearInterval(n.clock);
   clearInterval(n.countdown);
   clearTimeout(n.reader);
@@ -335,9 +338,11 @@ function state() {
 export function room() {
   const n = now;
   const text = el('div', { id: 'text', class: 'lines', role: 'log', 'aria-label': 'Live text', tabindex: '0', onscroll: () => { $('latest').hidden = text.scrollHeight - text.scrollTop - text.clientHeight < 80 || !n.lines.length; } });
-  const title = el('input', { class: 'title', value: n.meeting.named ? n.meeting.title : '', placeholder: 'Title (optional)', maxLength: 120, dir: 'auto', 'aria-label': 'Title',
+  const title = el('input', { class: 'title', value: n.title ?? (n.meeting.named ? n.meeting.title : ''), placeholder: 'Title (optional)', maxLength: 120, dir: 'auto', 'aria-label': 'Title',
     onkeydown: e => e.key === 'Enter' && title.blur(),
-    onchange: action(async () => { if (title.value.trim()) { n.meeting = await api('PATCH', `/meetings/${n.meeting.id}`, { title: title.value }); changed(); } }) });
+    oninput: () => { n.title = title.value; },
+    // When this fails, the title goes with the end of the recording.
+    onchange: async () => { if (title.value.trim()) try { n.meeting = await api('PATCH', `/meetings/${n.meeting.id}`, { title: title.value }); changed(); } catch { /* later */ } } });
   const pad = el('textarea', { value: n.pad, placeholder: 'Type what matters to you. The notes will cover it.', dir: 'auto', maxLength: 50_000, 'aria-label': 'Your own notes',
     oninput: () => { n.pad = pad.value; typed(n.meeting.id, n.pad); } });
   queueMicrotask(() => { state(); showLines(n, 0); text.scrollTop = text.scrollHeight; });
