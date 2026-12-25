@@ -81,7 +81,7 @@
     "bundle": {
         "active": true,
         "shortDescription": "Privacy-first AI meeting note taker",
-        "longDescription": "Record meetings, transcribe audio on your Mac and create summaries with a local model or a provider you choose. Based on Meetily Community Edition (MIT).",
+        "longDescription": "Record meetings, transcribe audio on your computer and create summaries with a local model or a provider you choose. Based on Meetily Community Edition (MIT).",
         "category": "Productivity",
         "publisher": "Meeting Notes",
         "homepage": "https://github.com/AliProgrammin/meeting-notes",
